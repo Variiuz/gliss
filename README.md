@@ -53,3 +53,7 @@ gliss-setup.exe [--install|--uninstall]
 ```
 
 </details>
+
+---
+
+[MIT License](LICENSE) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
