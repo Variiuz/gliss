@@ -10,6 +10,7 @@ mod media;
 mod menu_window;
 mod monitor;
 mod renderer;
+mod theme;
 mod tray;
 
 use std::env;
@@ -29,6 +30,10 @@ fn main() {
     let want_quit = args.iter().any(|a| a == "--quit" || a == "-q");
     let want_preview = args.iter().any(|a| a == "--preview" || a == "-p");
     let want_menu = args.iter().any(|a| a == "--menu" || a == "-m");
+    let theme_override = args
+        .windows(2)
+        .find(|w| w[0] == "--theme" || w[0] == "-t")
+        .map(|w| w[1].clone());
 
     if want_quit {
         if let Ok(existing) = unsafe { FindWindowW(TRAY_HOST_CLASS, PCWSTR::null()) }
@@ -41,9 +46,6 @@ fn main() {
         return;
     }
 
-    // Single-instance guard:
-    // - `gliss --preview` triggers the top-center fly-in on the running instance.
-    // - Launching Gliss normally (e.g. from Start Menu) opens its Frosted Dark Glass main menu.
     let mutex = unsafe { CreateMutexW(None, false, w!("Local\\Gliss_SingleInstance_Mutex_v1")) };
     let already_running = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
     if already_running {
@@ -68,7 +70,7 @@ fn main() {
     }
 
     let ro_ok = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_ok();
-    let _ = app::run(want_preview, want_menu);
+    let _ = app::run(want_preview, want_menu, theme_override);
     if ro_ok {
         unsafe { RoUninitialize() };
     }

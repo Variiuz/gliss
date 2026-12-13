@@ -4,12 +4,11 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    pub theme: String,
     pub spotify_only: bool,
     pub click_through: bool,
     pub display_duration_ms: u32,
     pub top_margin_dp: f32,
-    pub blur_radius: f32,
-    pub dark_tint_alpha: f32,
     pub show_time_remaining: bool,
     pub paused: bool,
 }
@@ -17,12 +16,11 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            theme: "liquid-glass".to_string(),
             spotify_only: true,
             click_through: true,
             display_duration_ms: 3200,
             top_margin_dp: 14.0,
-            blur_radius: 22.0,
-            dark_tint_alpha: 0.64,
             show_time_remaining: true,
             paused: false,
         }
@@ -78,6 +76,9 @@ impl Config {
             let key = k.trim();
             let val = v.trim();
             match key {
+                "theme" if !val.is_empty() => {
+                    cfg.theme = val.to_string();
+                }
                 "spotify_only" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.spotify_only = b;
@@ -100,20 +101,6 @@ impl Config {
                         cfg.top_margin_dp = n.clamp(0.0, 200.0);
                     }
                 }
-                "blur_radius" => {
-                    if let Ok(n) = val.parse::<f32>()
-                        && n.is_finite()
-                    {
-                        cfg.blur_radius = n.clamp(0.0, 48.0);
-                    }
-                }
-                "dark_tint_alpha" => {
-                    if let Ok(n) = val.parse::<f32>()
-                        && n.is_finite()
-                    {
-                        cfg.dark_tint_alpha = n.clamp(0.35, 0.96);
-                    }
-                }
                 "show_time_remaining" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.show_time_remaining = b;
@@ -132,21 +119,21 @@ impl Config {
 
     pub fn serialize(&self) -> String {
         format!(
-            "# Gliss configuration — edit and save, or toggle via the system tray menu\r\n\
+            "# Gliss configuration — edit and save, or switch live in the Gliss Main Menu\r\n\
+             # Built-in themes: liquid-glass | glassed-og | windows-11 | frost-light\r\n\
+             # Add custom themes by dropping *.ini files into %APPDATA%\\Gliss\\themes\\\r\n\
+             theme = {}\r\n\
              spotify_only = {}\r\n\
              click_through = {}\r\n\
              display_duration_ms = {}\r\n\
              top_margin_dp = {:.0}\r\n\
-             blur_radius = {:.1}\r\n\
-             dark_tint_alpha = {:.2}\r\n\
              show_time_remaining = {}\r\n\
              paused = {}\r\n",
+            self.theme,
             self.spotify_only,
             self.click_through,
             self.display_duration_ms,
             self.top_margin_dp,
-            self.blur_radius,
-            self.dark_tint_alpha,
             self.show_time_remaining,
             self.paused,
         )
@@ -168,12 +155,11 @@ mod tests {
     #[test]
     fn round_trip_config() {
         let cfg = Config {
+            theme: "windows-11".into(),
             spotify_only: false,
             click_through: false,
             display_duration_ms: 4500,
             top_margin_dp: 24.0,
-            blur_radius: 26.5,
-            dark_tint_alpha: 0.80,
             show_time_remaining: true,
             paused: true,
         };
@@ -188,18 +174,16 @@ mod tests {
             # comment
             ; semicolon comment
             not_a_pair
+            theme = glassed-og
             spotify_only = off
             click_through = invalid
             display_duration_ms = 50
-            blur_radius = 999.0
-            dark_tint_alpha = 0.05
             unknown_key = hello
         ";
         let parsed = Config::parse(text);
+        assert_eq!(parsed.theme, "glassed-og");
         assert!(!parsed.spotify_only);
-        assert!(parsed.click_through); // fell back to default
+        assert!(parsed.click_through);
         assert_eq!(parsed.display_duration_ms, 1000);
-        assert_eq!(parsed.blur_radius, 48.0);
-        assert_eq!(parsed.dark_tint_alpha, 0.35);
     }
 }

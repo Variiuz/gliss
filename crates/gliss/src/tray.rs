@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
     SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
     TrackPopupMenuEx,
 };
@@ -34,7 +34,9 @@ pub const CMD_PAUSED: u32 = 1004;
 pub const CMD_AUTOSTART: u32 = 1005;
 pub const CMD_OPEN_CONFIG: u32 = 1006;
 pub const CMD_RELOAD_CONFIG: u32 = 1007;
+pub const CMD_OPEN_THEMES: u32 = 1008;
 pub const CMD_QUIT: u32 = 1099;
+pub const CMD_THEME_BASE: u32 = 2000;
 
 /// Opts Win32 context menus into Windows 11 native dark theme via uxtheme ordinals 135 & 136.
 pub fn enable_native_dark_menus() {
@@ -61,6 +63,8 @@ pub struct TrayMenuState<'a> {
     pub click_through: bool,
     pub paused: bool,
     pub autostart: bool,
+    pub active_theme_id: &'a str,
+    pub themes: &'a [(String, String)],
 }
 
 pub struct TrayIcon {
@@ -133,6 +137,34 @@ impl TrayIcon {
 
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_MENU as usize, w!("Open Gliss"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_PREVIEW as usize, w!("Preview Fly-In"));
+
+            if let Ok(theme_sub) = CreatePopupMenu() {
+                for (idx, (id, name)) in state.themes.iter().take(64).enumerate() {
+                    let label = to_wide(name);
+                    let checked = id.eq_ignore_ascii_case(state.active_theme_id);
+                    let _ = AppendMenuW(
+                        theme_sub,
+                        MF_STRING | check_flag(checked),
+                        (CMD_THEME_BASE as usize) + idx,
+                        PCWSTR(label.as_ptr()),
+                    );
+                }
+                let _ = AppendMenuW(theme_sub, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(
+                    theme_sub,
+                    MF_STRING,
+                    CMD_OPEN_THEMES as usize,
+                    w!("Open Themes Folder..."),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    theme_sub.0 as usize,
+                    w!("Theme"),
+                );
+            }
+
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(
                 menu,
                 MF_STRING | check_flag(state.spotify_only),

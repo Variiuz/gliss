@@ -31,10 +31,11 @@ use crate::media::{MediaController, TrackSnapshot, TriggerKind, WM_APP_MEDIA_EVE
 use crate::menu_window::{MenuHit, MenuMetrics, MenuWindowRenderer};
 use crate::monitor::{TargetMonitor, monitor_at_cursor};
 use crate::renderer::{ButtonRects, ControlButton, PillRenderer};
+use crate::theme::{Theme, ensure_themes_dir, find_theme, load_all_themes};
 use crate::tray::{
-    CMD_AUTOSTART, CMD_CLICK_THROUGH, CMD_OPEN_CONFIG, CMD_OPEN_MENU, CMD_PAUSED, CMD_PREVIEW,
-    CMD_QUIT, CMD_RELOAD_CONFIG, CMD_SPOTIFY_ONLY, TrayIcon, TrayMenuState, WM_APP_TRAY,
-    enable_native_dark_menus,
+    CMD_AUTOSTART, CMD_CLICK_THROUGH, CMD_OPEN_CONFIG, CMD_OPEN_MENU, CMD_OPEN_THEMES, CMD_PAUSED,
+    CMD_PREVIEW, CMD_QUIT, CMD_RELOAD_CONFIG, CMD_SPOTIFY_ONLY, CMD_THEME_BASE, TrayIcon,
+    TrayMenuState, WM_APP_TRAY, enable_native_dark_menus,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -67,6 +68,7 @@ struct AppState {
     taskbar_created_msg: u32,
 
     config: Config,
+    themes: Vec<Theme>,
     tray: TrayIcon,
     media: MediaController,
     compositor: GlassCompositor,
@@ -94,9 +96,15 @@ thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
 }
 
-pub fn run(initial_preview: bool, initial_menu: bool) -> Result<()> {
+pub fn run(initial_preview: bool, initial_menu: bool, theme_override: Option<String>) -> Result<()> {
     enable_native_dark_menus();
-    let config = Config::load();
+    let mut config = Config::load();
+    let themes = load_all_themes();
+    if let Some(tid) = theme_override {
+        config.theme = tid;
+        let _ = config.save();
+    }
+    let active_theme = find_theme(&themes, &config.theme).clone();
     let initial_mon = monitor_at_cursor();
     let initial_metrics =
         LayoutMetrics::compute(initial_mon.dpi, config.top_margin_dp, !config.click_through);
@@ -208,7 +216,12 @@ pub fn run(initial_preview: bool, initial_menu: bool) -> Result<()> {
     }
 
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let compositor = GlassCompositor::new(overlay_hwnd, initial_metrics, config.blur_radius)?;
+    let compositor = GlassCompositor::new(
+        overlay_hwnd,
+        initial_metrics,
+        active_theme.blur_radius,
+        active_theme.corner_radius,
+    )?;
     let renderer = PillRenderer::new(compositor.d2d_factory().clone())?;
     let menu_renderer = MenuWindowRenderer::new(
         menu_hwnd,
@@ -216,7 +229,7 @@ pub fn run(initial_preview: bool, initial_menu: bool) -> Result<()> {
         compositor.graphics_device(),
         compositor.d2d_factory().clone(),
         initial_mon.dpi,
-        config.blur_radius,
+        &active_theme,
     )?;
     let tray = TrayIcon::new(tray_hwnd);
     let media = MediaController::start(tray_hwnd, config.spotify_only);
@@ -227,6 +240,7 @@ pub fn run(initial_preview: bool, initial_menu: bool) -> Result<()> {
         menu_hwnd,
         taskbar_created_msg,
         config,
+        themes,
         tray,
         media,
         compositor,
@@ -287,6 +301,69 @@ pub fn run(initial_preview: bool, initial_menu: bool) -> Result<()> {
 }
 
 impl AppState {
+    fn active_theme(&self) -> Theme {
+        find_theme(&self.themes, &self.config.theme).clone()
+    }
+
+    fn select_theme_by_id(&mut self, theme_id: &str) {
+        self.config.theme = theme_id.to_string();
+        let _ = self.config.save();
+        let theme = self.active_theme();
+
+        let metrics = LayoutMetrics::compute(
+            self.active_monitor.dpi,
+            self.config.top_margin_dp,
+            !self.config.click_through,
+        );
+        let _ = self
+            .compositor
+            .update_layout(metrics, theme.blur_radius, theme.corner_radius);
+        let _ = self
+            .menu_renderer
+            .update_for_theme_and_dpi(self.menu_renderer.metrics.dpi, &theme);
+
+        if self.menu_visible {
+            self.redraw_menu();
+        }
+        self.media.request_preview();
+    }
+
+    fn cycle_theme(&mut self, delta: isize) {
+        self.themes = load_all_themes();
+        if self.themes.is_empty() {
+            return;
+        }
+        let cur = self
+            .themes
+            .iter()
+            .position(|t| t.id.eq_ignore_ascii_case(&self.config.theme))
+            .unwrap_or(0) as isize;
+        let len = self.themes.len() as isize;
+        let next = ((cur + delta) % len + len) % len;
+        let id = self.themes[next as usize].id.clone();
+        self.select_theme_by_id(&id);
+    }
+
+    fn open_themes_folder(&self) {
+        let dir = ensure_themes_dir();
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
     fn handle_media_events(&mut self) {
         let updates = self.media.drain_updates();
         for update in updates {
@@ -341,8 +418,11 @@ impl AppState {
         self.active_monitor = target;
 
         let interactive = !self.config.click_through;
+        let theme = self.active_theme();
         let metrics = LayoutMetrics::compute(target.dpi, self.config.top_margin_dp, interactive);
-        let _ = self.compositor.update_layout(metrics, self.config.blur_radius);
+        let _ = self
+            .compositor
+            .update_layout(metrics, theme.blur_radius, theme.corner_radius);
 
         let host_rect = target.host_window_rect(metrics.host_w_dp, metrics.host_h_dp);
         unsafe {
@@ -450,7 +530,7 @@ impl AppState {
         let now = Instant::now();
         let anim_secs = now.saturating_duration_since(self.shown_at).as_secs_f32();
         let interactive = !self.config.click_through;
-        let dark_tint_alpha = self.config.dark_tint_alpha;
+        let theme = self.active_theme();
         let show_time_remaining = self.config.show_time_remaining;
         let hovered = self.hovered_btn;
         let pressed = self.pressed_btn;
@@ -461,7 +541,7 @@ impl AppState {
                 metrics,
                 has_backdrop,
                 track,
-                dark_tint_alpha,
+                &theme,
                 show_time_remaining,
                 interactive,
                 hovered,
@@ -480,7 +560,7 @@ impl AppState {
                     metrics,
                     has_backdrop,
                     track,
-                    dark_tint_alpha,
+                    &theme,
                     show_time_remaining,
                     interactive,
                     hovered,
@@ -493,10 +573,10 @@ impl AppState {
     }
 
     fn show_menu_window(&mut self) {
+        self.themes = load_all_themes();
         let mon = monitor_at_cursor();
-        let _ = self
-            .menu_renderer
-            .update_dpi(mon.dpi, self.config.blur_radius);
+        let theme = self.active_theme();
+        let _ = self.menu_renderer.update_for_theme_and_dpi(mon.dpi, &theme);
         let rect = self.menu_renderer.metrics.centered_rect(mon);
         self.menu_visible = true;
         self.menu_hovered = None;
@@ -540,9 +620,11 @@ impl AppState {
 
     fn redraw_menu(&mut self) {
         let auto = autostart::is_enabled();
+        let theme = self.active_theme();
         let _ = self.menu_renderer.render(
             self.current_track.as_ref(),
             &self.config,
+            &theme,
             auto,
             self.menu_hovered,
             self.menu_pressed,
@@ -578,7 +660,10 @@ impl AppState {
             self.config.top_margin_dp,
             !self.config.click_through,
         );
-        let _ = self.compositor.update_layout(metrics, self.config.blur_radius);
+        let theme = self.active_theme();
+        let _ = self
+            .compositor
+            .update_layout(metrics, theme.blur_radius, theme.corner_radius);
         let host_rect = self
             .active_monitor
             .host_window_rect(metrics.host_w_dp, metrics.host_h_dp);
@@ -649,10 +734,13 @@ impl AppState {
                 let _ = autostart::set_enabled(target);
             }
             CMD_OPEN_CONFIG => self.open_config_file(),
+            CMD_OPEN_THEMES => self.open_themes_folder(),
             CMD_RELOAD_CONFIG => {
                 let old_spotify = self.config.spotify_only;
                 let old_ct = self.config.click_through;
                 self.config = Config::load();
+                self.themes = load_all_themes();
+                let theme = self.active_theme();
                 if self.config.spotify_only != old_spotify {
                     self.media.set_spotify_only(self.config.spotify_only);
                 }
@@ -664,12 +752,24 @@ impl AppState {
                     self.config.top_margin_dp,
                     !self.config.click_through,
                 );
-                let _ = self.compositor.update_layout(metrics, self.config.blur_radius);
+                let _ = self
+                    .compositor
+                    .update_layout(metrics, theme.blur_radius, theme.corner_radius);
+                let _ = self
+                    .menu_renderer
+                    .update_for_theme_and_dpi(self.menu_renderer.metrics.dpi, &theme);
                 self.trigger_flyin(true);
             }
             CMD_QUIT => unsafe {
                 PostQuitMessage(0);
             },
+            id if id >= CMD_THEME_BASE && (id - CMD_THEME_BASE) < 64 => {
+                let idx = (id - CMD_THEME_BASE) as usize;
+                if let Some(t) = self.themes.get(idx) {
+                    let tid = t.id.clone();
+                    self.select_theme_by_id(&tid);
+                }
+            }
             _ => {}
         }
         if self.menu_visible {
@@ -686,6 +786,14 @@ impl AppState {
             MenuHit::MediaPrev => self.media.skip_previous(),
             MenuHit::MediaPlayPause => self.media.toggle_play_pause(),
             MenuHit::MediaNext => self.media.skip_next(),
+            MenuHit::ThemePrev => {
+                self.cycle_theme(-1);
+                return;
+            }
+            MenuHit::ThemeNext => {
+                self.cycle_theme(1);
+                return;
+            }
             MenuHit::ToggleSpotifyOnly => {
                 self.config.spotify_only = !self.config.spotify_only;
                 let _ = self.config.save();
@@ -717,8 +825,8 @@ impl AppState {
             MenuHit::ActionPreview => {
                 self.media.request_preview();
             }
-            MenuHit::ActionOpenConfig => {
-                self.open_config_file();
+            MenuHit::ActionThemesFolder => {
+                self.open_themes_folder();
             }
             MenuHit::ActionQuit => {
                 unsafe { PostQuitMessage(0) };
@@ -731,7 +839,8 @@ impl AppState {
         }
     }
 
-    fn show_tray_menu(&self) {
+    fn show_tray_menu(&mut self) {
+        self.themes = load_all_themes();
         let status_line = match self.current_track {
             Some(ref t) if !t.artist.is_empty() => format!("{} — {}", t.title, t.artist),
             Some(ref t) => t.title.clone(),
@@ -743,12 +852,19 @@ impl AppState {
                 }
             }
         };
+        let theme_items: Vec<(String, String)> = self
+            .themes
+            .iter()
+            .map(|t| (t.id.clone(), t.name.clone()))
+            .collect();
         let state = TrayMenuState {
             status_line: &status_line,
             spotify_only: self.config.spotify_only,
             click_through: self.config.click_through,
             paused: self.config.paused,
             autostart: autostart::is_enabled(),
+            active_theme_id: &self.config.theme,
+            themes: &theme_items,
         };
         self.tray.show_context_menu(&state);
     }

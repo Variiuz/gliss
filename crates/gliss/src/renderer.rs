@@ -5,9 +5,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
-    D2D1_CAP_STYLE_ROUND, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_PROPERTIES1,
+    D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_CAP_STYLE_ROUND,
+    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1StrokeStyle,
 };
@@ -23,8 +25,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_core::{PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::compositor::{LayoutMetrics, PILL_CORNER_RADIUS_DP};
+use crate::compositor::LayoutMetrics;
 use crate::media::{AccentColor, DecodedArtwork, TrackSnapshot, format_time_remaining};
+use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlButton {
@@ -100,6 +103,7 @@ pub struct PillRenderer {
 
     cached_art_hash: u64,
     cached_art_bitmap: Option<ID2D1Bitmap1>,
+    cached_flow_bitmap: Option<ID2D1Bitmap1>,
 }
 
 impl PillRenderer {
@@ -189,12 +193,14 @@ impl PillRenderer {
             round_stroke,
             cached_art_hash: 0,
             cached_art_bitmap: None,
+            cached_flow_bitmap: None,
         })
     }
 
     pub fn invalidate_gpu_cache(&mut self) {
         self.cached_art_hash = 0;
         self.cached_art_bitmap = None;
+        self.cached_flow_bitmap = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -204,7 +210,7 @@ impl PillRenderer {
         m: LayoutMetrics,
         has_live_backdrop: bool,
         track: &TrackSnapshot,
-        dark_tint_alpha: f32,
+        theme: &Theme,
         show_time_remaining: bool,
         interactive: bool,
         hovered_btn: Option<ControlButton>,
@@ -212,11 +218,13 @@ impl PillRenderer {
         anim_secs: f32,
         now: Instant,
     ) -> Result<()> {
-        let accent = track
+        let album_accent = track
             .artwork
             .as_ref()
             .map(|a| a.accent)
             .unwrap_or_default();
+        let accent = theme.resolve_accent(album_accent);
+        let corner_r = theme.corner_radius;
 
         unsafe {
             dc.Clear(Some(&D2D1_COLOR_F {
@@ -233,124 +241,192 @@ impl PillRenderer {
                     right: m.pill_w_dp,
                     bottom: m.pill_h_dp,
                 },
-                radiusX: PILL_CORNER_RADIUS_DP,
-                radiusY: PILL_CORNER_RADIUS_DP,
+                radiusX: corner_r,
+                radiusY: corner_r,
             };
 
-            // 1. Obsidian frosted glass base tint (opaque fallback if backdrop unavailable).
+            // 1. Translucent theme glass tint (opaque fallback if backdrop unavailable).
             let base_alpha = if has_live_backdrop {
-                dark_tint_alpha.clamp(0.45, 0.94)
+                theme.tint_alpha
             } else {
-                0.93
+                0.92
             };
-            let base_brush = dc.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.052,
-                    g: 0.058,
-                    b: 0.078,
-                    a: base_alpha,
-                },
-                None,
-            )?;
+            let base_brush = dc.CreateSolidColorBrush(&theme.tint_color(base_alpha), None)?;
             dc.FillRoundedRectangle(&full_rr, &base_brush);
 
-            // 2. Subtle adaptive album-art radial bloom on the left side of the dark glass.
-            let aura_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: accent.r,
-                        g: accent.g,
-                        b: accent.b,
-                        a: 0.17,
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.55,
-                    color: D2D1_COLOR_F {
-                        r: accent.r,
-                        g: accent.g,
-                        b: accent.b,
-                        a: 0.05,
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: accent.r,
-                        g: accent.g,
-                        b: accent.b,
-                        a: 0.0,
-                    },
-                },
-            ];
-            let aura_col = dc.CreateGradientStopCollection(
-                &aura_stops,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_BUFFER_PRECISION_8BPC_UNORM,
-                D2D1_EXTEND_MODE_CLAMP,
-                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-            )?;
-            let aura_brush = dc.CreateRadialGradientBrush(
-                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                    center: Vector2::new(46.0, 34.0),
-                    gradientOriginOffset: Vector2::new(0.0, 0.0),
-                    radiusX: 145.0,
-                    radiusY: 90.0,
-                },
-                None,
-                &aura_col,
-            )?;
-            dc.FillRoundedRectangle(&full_rr, &aura_brush);
+            // 2. Real multi-color album art flowing into the see-through glass (or subtle radial aura).
+            self.ensure_artwork_bitmaps(dc, track.artwork.as_ref())?;
+            if theme.album_flow
+                && theme.album_flow_opacity > 0.01
+                && let Some(ref flow_bmp) = self.cached_flow_bitmap
+            {
+                let flow_dim = track
+                    .artwork
+                    .as_ref()
+                    .map(|a| a.flow_dim.max(1))
+                    .unwrap_or(24) as f32;
+                let flow_brush = dc.CreateBitmapBrush(
+                    flow_bmp,
+                    Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                    }),
+                    None,
+                )?;
+                let flow_w = m.pill_w_dp * 0.64;
+                let flow_h = m.pill_h_dp * 1.50;
+                flow_brush.SetTransform(&Matrix3x2 {
+                    M11: flow_w / flow_dim,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: flow_h / flow_dim,
+                    M31: -14.0,
+                    M32: -(flow_h - m.pill_h_dp) * 0.5,
+                });
 
-            // 3. Delicate curved top glass sheen.
-            let sheen_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.075,
+                let op = theme.album_flow_opacity;
+                let mask_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: op },
                     },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.45,
-                    color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.012,
+                    D2D1_GRADIENT_STOP {
+                        position: 0.42,
+                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: op * 0.44 },
                     },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.0,
+                    D2D1_GRADIENT_STOP {
+                        position: 0.78,
+                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: op * 0.08 },
                     },
-                },
-            ];
-            let sheen_col = dc.CreateGradientStopCollection(
-                &sheen_stops,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_BUFFER_PRECISION_8BPC_UNORM,
-                D2D1_EXTEND_MODE_CLAMP,
-                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-            )?;
-            let sheen_brush = dc.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2::new(0.0, 0.0),
-                    endPoint: Vector2::new(0.0, m.pill_h_dp),
-                },
-                None,
-                &sheen_col,
-            )?;
-            dc.FillRoundedRectangle(&full_rr, &sheen_brush);
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 },
+                    },
+                ];
+                let mask_col = dc.CreateGradientStopCollection(
+                    &mask_stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                )?;
+                let mask_brush = dc.CreateRadialGradientBrush(
+                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: Vector2::new(40.0, m.pill_h_dp * 0.5),
+                        gradientOriginOffset: Vector2::new(-8.0, 0.0),
+                        radiusX: m.pill_w_dp * 0.56,
+                        radiusY: m.pill_h_dp * 1.15,
+                    },
+                    None,
+                    &mask_col,
+                )?;
+
+                let layer_params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: full_rr.rect,
+                    geometricMask: std::mem::ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(Some(mask_brush.into())),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                dc.PushLayer(&layer_params, None);
+                dc.FillRoundedRectangle(&full_rr, &flow_brush);
+                dc.PopLayer();
+                std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
+            } else if theme.album_aura_opacity > 0.01 {
+                let aura_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F {
+                            r: accent.r,
+                            g: accent.g,
+                            b: accent.b,
+                            a: theme.album_aura_opacity,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2D1_COLOR_F {
+                            r: accent.r,
+                            g: accent.g,
+                            b: accent.b,
+                            a: 0.0,
+                        },
+                    },
+                ];
+                let aura_col = dc.CreateGradientStopCollection(
+                    &aura_stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                )?;
+                let aura_brush = dc.CreateRadialGradientBrush(
+                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: Vector2::new(46.0, 34.0),
+                        gradientOriginOffset: Vector2::new(0.0, 0.0),
+                        radiusX: 145.0,
+                        radiusY: 90.0,
+                    },
+                    None,
+                    &aura_col,
+                )?;
+                dc.FillRoundedRectangle(&full_rr, &aura_brush);
+            }
+
+            // 3. Crisp top crystal glass sheen.
+            if theme.sheen_alpha > 0.005 {
+                let sheen_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: theme.sheen_alpha,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.42,
+                        color: D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: theme.sheen_alpha * 0.20,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.0,
+                        },
+                    },
+                ];
+                let sheen_col = dc.CreateGradientStopCollection(
+                    &sheen_stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                )?;
+                let sheen_brush = dc.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2::new(0.0, 0.0),
+                        endPoint: Vector2::new(0.0, m.pill_h_dp),
+                    },
+                    None,
+                    &sheen_col,
+                )?;
+                dc.FillRoundedRectangle(&full_rr, &sheen_brush);
+            }
 
             // 4. Album artwork (48x48 DIP rounded tile with subtle specular border).
             let art_rect = D2D_RECT_F {
@@ -359,7 +435,8 @@ impl PillRenderer {
                 right: 58.0,
                 bottom: 58.0,
             };
-            self.draw_album_art(dc, art_rect, track.artwork.as_ref(), accent, m.scale)?;
+            let art_r = (corner_r * 0.56).clamp(6.0, 12.0);
+            self.draw_album_art(dc, art_rect, track.artwork.as_ref(), accent, art_r, m.scale)?;
 
             // 5. Text + micro timeline column.
             let text_left = 70.0f32;
@@ -374,15 +451,7 @@ impl PillRenderer {
             let title_top = if has_timeline { 10.0 } else { 15.0 };
             let artist_top = if has_timeline { 28.0 } else { 34.0 };
 
-            let title_brush = dc.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.96,
-                    g: 0.97,
-                    b: 0.99,
-                    a: 0.98,
-                },
-                None,
-            )?;
+            let title_brush = dc.CreateSolidColorBrush(&theme.primary_color(0.98), None)?;
             self.draw_trimmed_text(
                 dc,
                 &track.title,
@@ -395,6 +464,7 @@ impl PillRenderer {
                 },
                 &title_brush,
                 false,
+                theme.text_shadow_alpha,
             )?;
 
             let artist_line = if !track.is_playing {
@@ -409,15 +479,7 @@ impl PillRenderer {
                 track.artist.clone()
             };
 
-            let artist_brush = dc.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.65,
-                    g: 0.69,
-                    b: 0.77,
-                    a: 0.92,
-                },
-                None,
-            )?;
+            let artist_brush = dc.CreateSolidColorBrush(&theme.secondary_color(0.94), None)?;
             self.draw_trimmed_text(
                 dc,
                 &artist_line,
@@ -430,6 +492,7 @@ impl PillRenderer {
                 },
                 &artist_brush,
                 false,
+                theme.text_shadow_alpha * 0.8,
             )?;
 
             // 6. Micro progress bar & tabular time remaining (-M:SS).
@@ -443,7 +506,7 @@ impl PillRenderer {
                 };
 
                 let bar_y = 53.0f32;
-                let bar_h = 2.6f32;
+                let bar_h = 2.2f32;
                 let bar_left = text_left;
                 let bar_right = if show_time_remaining {
                     (text_left + text_w - time_col_w - 6.0).max(bar_left + 30.0)
@@ -452,11 +515,10 @@ impl PillRenderer {
                 };
 
                 let track_bg = dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.13,
+                    &if theme.is_light {
+                        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.14 }
+                    } else {
+                        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.18 }
                     },
                     None,
                 )?;
@@ -479,15 +541,25 @@ impl PillRenderer {
                 });
                 if fill_w > 0.0 {
                     let fill_stops = if track.is_playing {
+                        let start_c = if theme.is_light {
+                            D2D1_COLOR_F {
+                                r: accent.r * 0.75,
+                                g: accent.g * 0.75,
+                                b: accent.b * 0.75,
+                                a: 0.92,
+                            }
+                        } else {
+                            D2D1_COLOR_F {
+                                r: 0.96,
+                                g: 0.98,
+                                b: 1.0,
+                                a: 0.92,
+                            }
+                        };
                         [
                             D2D1_GRADIENT_STOP {
                                 position: 0.0,
-                                color: D2D1_COLOR_F {
-                                    r: 0.95,
-                                    g: 0.97,
-                                    b: 1.0,
-                                    a: 0.88,
-                                },
+                                color: start_c,
                             },
                             D2D1_GRADIENT_STOP {
                                 position: 1.0,
@@ -500,25 +572,10 @@ impl PillRenderer {
                             },
                         ]
                     } else {
+                        let paused_c = theme.secondary_color(0.48);
                         [
-                            D2D1_GRADIENT_STOP {
-                                position: 0.0,
-                                color: D2D1_COLOR_F {
-                                    r: 0.72,
-                                    g: 0.76,
-                                    b: 0.84,
-                                    a: 0.45,
-                                },
-                            },
-                            D2D1_GRADIENT_STOP {
-                                position: 1.0,
-                                color: D2D1_COLOR_F {
-                                    r: 0.72,
-                                    g: 0.76,
-                                    b: 0.84,
-                                    a: 0.55,
-                                },
-                            },
+                            D2D1_GRADIENT_STOP { position: 0.0, color: paused_c },
+                            D2D1_GRADIENT_STOP { position: 1.0, color: paused_c },
                         ]
                     };
                     let fill_col = dc.CreateGradientStopCollection(
@@ -548,18 +605,43 @@ impl PillRenderer {
                         radiusY: bar_h * 0.5,
                     };
                     dc.FillRoundedRectangle(&fill_rr, &fill_brush);
+
+                    if theme.progress_dot {
+                        let head_x = (bar_left + fill_w).clamp(bar_left + 2.0, bar_right - 2.0);
+                        let halo = dc.CreateSolidColorBrush(
+                            &D2D1_COLOR_F {
+                                r: accent.r * 0.5 + 0.5,
+                                g: accent.g * 0.5 + 0.5,
+                                b: accent.b * 0.5 + 0.5,
+                                a: if track.is_playing { 0.30 } else { 0.14 },
+                            },
+                            None,
+                        )?;
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2::new(head_x, bar_y),
+                                radiusX: 4.5,
+                                radiusY: 4.5,
+                            },
+                            &halo,
+                        );
+                        let dot = dc.CreateSolidColorBrush(
+                            &theme.primary_color(if track.is_playing { 0.96 } else { 0.62 }),
+                            None,
+                        )?;
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2::new(head_x, bar_y),
+                                radiusX: 2.3,
+                                radiusY: 2.3,
+                            },
+                            &dot,
+                        );
+                    }
                 }
 
                 if show_time_remaining {
-                    let time_brush = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 0.62,
-                            g: 0.66,
-                            b: 0.75,
-                            a: 0.88,
-                        },
-                        None,
-                    )?;
+                    let time_brush = dc.CreateSolidColorBrush(&theme.secondary_color(0.92), None)?;
                     self.draw_trimmed_text(
                         dc,
                         &rem_str,
@@ -572,6 +654,7 @@ impl PillRenderer {
                         },
                         &time_brush,
                         true,
+                        theme.text_shadow_alpha * 0.7,
                     )?;
                 }
             }
@@ -582,41 +665,43 @@ impl PillRenderer {
                     dc,
                     ButtonRects::for_metrics(m),
                     track.is_playing,
+                    theme,
                     hovered_btn,
                     pressed_btn,
                 )?;
             } else {
-                self.draw_status_indicator(dc, m, track.is_playing, accent, anim_secs)?;
+                self.draw_status_indicator(dc, m, track.is_playing, accent, theme, anim_secs)?;
             }
 
             // 8. Crisp 1 physical-pixel top-lit specular glass inner border.
             let px = 1.0 / m.scale;
+            let rim_rgb = if theme.is_light { (1.0, 1.0, 1.0) } else { (1.0, 1.0, 1.0) };
             let rim_stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
                     color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.24,
+                        r: rim_rgb.0,
+                        g: rim_rgb.1,
+                        b: rim_rgb.2,
+                        a: theme.rim_top_alpha,
                     },
                 },
                 D2D1_GRADIENT_STOP {
-                    position: 0.45,
+                    position: 0.48,
                     color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.09,
+                        r: rim_rgb.0,
+                        g: rim_rgb.1,
+                        b: rim_rgb.2,
+                        a: (theme.rim_top_alpha + theme.rim_bottom_alpha) * 0.38,
                     },
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
                     color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.05,
+                        r: rim_rgb.0,
+                        g: rim_rgb.1,
+                        b: rim_rgb.2,
+                        a: theme.rim_bottom_alpha,
                     },
                 },
             ];
@@ -643,12 +728,64 @@ impl PillRenderer {
                     right: m.pill_w_dp - px * 0.5,
                     bottom: m.pill_h_dp - px * 0.5,
                 },
-                radiusX: PILL_CORNER_RADIUS_DP - px * 0.5,
-                radiusY: PILL_CORNER_RADIUS_DP - px * 0.5,
+                radiusX: (corner_r - px * 0.5).max(0.0),
+                radiusY: (corner_r - px * 0.5).max(0.0),
             };
             dc.DrawRoundedRectangle(&rim_rr, &rim_brush, px, None);
         }
 
+        Ok(())
+    }
+
+    fn ensure_artwork_bitmaps(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        artwork: Option<&DecodedArtwork>,
+    ) -> Result<()> {
+        let Some(art) = artwork else {
+            self.cached_art_hash = 0;
+            self.cached_art_bitmap = None;
+            self.cached_flow_bitmap = None;
+            return Ok(());
+        };
+        if self.cached_art_hash == art.hash
+            && self.cached_art_bitmap.is_some()
+            && self.cached_flow_bitmap.is_some()
+        {
+            return Ok(());
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        unsafe {
+            let bmp = dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: art.width,
+                    height: art.height,
+                },
+                Some(art.bgra.as_ptr() as *const _),
+                art.width * 4,
+                &props,
+            )?;
+            let flow = dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: art.flow_dim,
+                    height: art.flow_dim,
+                },
+                Some(art.flow_bgra.as_ptr() as *const _),
+                art.flow_dim * 4,
+                &props,
+            )?;
+            self.cached_art_bitmap = Some(bmp);
+            self.cached_flow_bitmap = Some(flow);
+            self.cached_art_hash = art.hash;
+        }
         Ok(())
     }
 
@@ -658,9 +795,9 @@ impl PillRenderer {
         rect: D2D_RECT_F,
         artwork: Option<&DecodedArtwork>,
         accent: AccentColor,
+        radius: f32,
         scale: f32,
     ) -> Result<()> {
-        let radius = 11.0f32;
         let rr = D2D1_ROUNDED_RECT {
             rect,
             radiusX: radius,
@@ -674,7 +811,7 @@ impl PillRenderer {
                     r: 0.0,
                     g: 0.0,
                     b: 0.0,
-                    a: 0.32,
+                    a: 0.28,
                 },
                 None,
             )?;
@@ -693,28 +830,7 @@ impl PillRenderer {
             );
 
             if let Some(art) = artwork {
-                if self.cached_art_hash != art.hash || self.cached_art_bitmap.is_none() {
-                    let props = D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                        ..Default::default()
-                    };
-                    let bmp = dc.CreateBitmap(
-                        D2D_SIZE_U {
-                            width: art.width,
-                            height: art.height,
-                        },
-                        Some(art.bgra.as_ptr() as *const _),
-                        art.width * 4,
-                        &props,
-                    )?;
-                    self.cached_art_bitmap = Some(bmp);
-                    self.cached_art_hash = art.hash;
-                }
+                self.ensure_artwork_bitmaps(dc, Some(art))?;
 
                 if let Some(ref bmp) = self.cached_art_bitmap {
                     let bmp_brush = dc.CreateBitmapBrush(
@@ -841,6 +957,7 @@ impl PillRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_trimmed_text(
         &self,
         dc: &ID2D1DeviceContext,
@@ -849,6 +966,7 @@ impl PillRenderer {
         rect: D2D_RECT_F,
         brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
         tabular: bool,
+        shadow_alpha: f32,
     ) -> Result<()> {
         if text.is_empty() {
             return Ok(());
@@ -867,6 +985,23 @@ impl PillRenderer {
                     },
                 );
             }
+            if shadow_alpha > 0.02 {
+                let sh = dc.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: shadow_alpha,
+                    },
+                    None,
+                )?;
+                dc.DrawTextLayout(
+                    Vector2::new(rect.left, rect.top + 1.0),
+                    &layout,
+                    &sh,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
             dc.DrawTextLayout(
                 Vector2::new(rect.left, rect.top),
                 &layout,
@@ -883,6 +1018,7 @@ impl PillRenderer {
         m: LayoutMetrics,
         is_playing: bool,
         accent: AccentColor,
+        theme: &Theme,
         anim_secs: f32,
     ) -> Result<()> {
         let cx = m.pill_w_dp - 22.0;
@@ -890,7 +1026,6 @@ impl PillRenderer {
 
         unsafe {
             if is_playing {
-                // Minimal 3-bar living acoustic waveform tinted softly toward album accent.
                 let bar_w = 2.6f32;
                 let spacing = 5.4f32;
                 let phases = [0.0f32, 1.9, 3.6];
@@ -899,11 +1034,20 @@ impl PillRenderer {
                 let maxs = [13.5f32, 18.0, 15.0];
 
                 let brush = dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: accent.r * 0.72 + 0.28,
-                        g: accent.g * 0.72 + 0.28,
-                        b: accent.b * 0.72 + 0.28,
-                        a: 0.92,
+                    &if theme.is_light {
+                        D2D1_COLOR_F {
+                            r: accent.r * 0.72,
+                            g: accent.g * 0.72,
+                            b: accent.b * 0.72,
+                            a: 0.94,
+                        }
+                    } else {
+                        D2D1_COLOR_F {
+                            r: accent.r * 0.72 + 0.28,
+                            g: accent.g * 0.72 + 0.28,
+                            b: accent.b * 0.72 + 0.28,
+                            a: 0.94,
+                        }
                     },
                     None,
                 )?;
@@ -925,16 +1069,7 @@ impl PillRenderer {
                     dc.FillRoundedRectangle(&rr, &brush);
                 }
             } else {
-                // Minimal crisp two-bar Pause glyph.
-                let brush = dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.80,
-                        g: 0.84,
-                        b: 0.91,
-                        a: 0.72,
-                    },
-                    None,
-                )?;
+                let brush = dc.CreateSolidColorBrush(&theme.secondary_color(0.80), None)?;
                 for dx in [-3.2f32, 3.2f32] {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -958,6 +1093,7 @@ impl PillRenderer {
         dc: &ID2D1DeviceContext,
         rects: ButtonRects,
         is_playing: bool,
+        theme: &Theme,
         hovered: Option<ControlButton>,
         pressed: Option<ControlButton>,
     ) -> Result<()> {
@@ -975,11 +1111,10 @@ impl PillRenderer {
                 if is_pressed || is_hover {
                     let bg_alpha = if is_pressed { 0.22 } else { 0.12 };
                     let bg = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: bg_alpha,
+                        &if theme.is_light {
+                            D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: bg_alpha }
+                        } else {
+                            D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: bg_alpha }
                         },
                         None,
                     )?;
@@ -998,15 +1133,7 @@ impl PillRenderer {
                 } else {
                     0.78
                 };
-                let fg = dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.96,
-                        g: 0.97,
-                        b: 0.99,
-                        a: fg_alpha,
-                    },
-                    None,
-                )?;
+                let fg = dc.CreateSolidColorBrush(&theme.primary_color(fg_alpha), None)?;
 
                 let cx = (r.left + r.right) * 0.5;
                 let cy = (r.top + r.bottom) * 0.5;

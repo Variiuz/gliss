@@ -33,10 +33,9 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::blur_effect::GaussianBlurEffect;
 
-pub const PILL_WIDTH_COMPACT_DP: f32 = 356.0;
-pub const PILL_WIDTH_INTERACTIVE_DP: f32 = 398.0;
+pub const PILL_WIDTH_COMPACT_DP: f32 = 358.0;
+pub const PILL_WIDTH_INTERACTIVE_DP: f32 = 400.0;
 pub const PILL_HEIGHT_DP: f32 = 68.0;
-pub const PILL_CORNER_RADIUS_DP: f32 = 18.0;
 pub const HOST_PAD_X_DP: f32 = 28.0;
 pub const HOST_PAD_BOTTOM_DP: f32 = 34.0;
 
@@ -118,10 +117,16 @@ pub struct GlassCompositor {
     pub has_live_backdrop: bool,
     pub metrics: LayoutMetrics,
     blur_radius: f32,
+    corner_radius_dp: f32,
 }
 
 impl GlassCompositor {
-    pub fn new(hwnd: HWND, metrics: LayoutMetrics, blur_radius: f32) -> Result<Self> {
+    pub fn new(
+        hwnd: HWND,
+        metrics: LayoutMetrics,
+        blur_radius: f32,
+        corner_radius_dp: f32,
+    ) -> Result<Self> {
         let dq_controller = unsafe {
             CreateDispatcherQueueController(DispatcherQueueOptions {
                 dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
@@ -182,7 +187,7 @@ impl GlassCompositor {
 
         let clip_geometry = compositor.CreateRoundedRectangleGeometry()?;
         clip_geometry.SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
-        let r_px = PILL_CORNER_RADIUS_DP * metrics.scale;
+        let r_px = corner_radius_dp * metrics.scale;
         clip_geometry.SetCornerRadius(Vector2::new(r_px, r_px))?;
         let clip = compositor.CreateGeometricClipWithGeometry(&clip_geometry)?;
         glass_container.SetClip(&clip)?;
@@ -235,6 +240,7 @@ impl GlassCompositor {
             has_live_backdrop,
             metrics,
             blur_radius,
+            corner_radius_dp,
         };
         let _ = this.redraw_shadow();
         Ok(this)
@@ -252,19 +258,26 @@ impl GlassCompositor {
         &self.graphics_device
     }
 
-    pub fn update_layout(&mut self, metrics: LayoutMetrics, blur_radius: f32) -> Result<()> {
+    pub fn update_layout(
+        &mut self,
+        metrics: LayoutMetrics,
+        blur_radius: f32,
+        corner_radius_dp: f32,
+    ) -> Result<()> {
         let size_changed = (self.metrics.pill_w_px - metrics.pill_w_px).abs() > 0.5
             || (self.metrics.pill_h_px - metrics.pill_h_px).abs() > 0.5
             || (self.metrics.scale - metrics.scale).abs() > 0.01
             || (self.metrics.host_w_px - metrics.host_w_px).abs() > 0.5
             || (self.metrics.host_h_px - metrics.host_h_px).abs() > 0.5;
+        let corner_changed = (self.corner_radius_dp - corner_radius_dp).abs() > 0.25;
         let blur_changed = (self.blur_radius - blur_radius).abs() > 0.25
             || (self.metrics.scale - metrics.scale).abs() > 0.01;
 
         self.metrics = metrics;
         self.blur_radius = blur_radius;
+        self.corner_radius_dp = corner_radius_dp;
 
-        if size_changed {
+        if size_changed || corner_changed {
             self.host_root
                 .SetSize(Vector2::new(metrics.host_w_px, metrics.host_h_px))?;
             self.pill_root
@@ -274,33 +287,37 @@ impl GlassCompositor {
 
             let shadow_w = metrics.pill_w_px + metrics.shadow_pad_px * 2.0;
             let shadow_h = metrics.pill_h_px + metrics.shadow_pad_px * 2.0;
-            self.shadow_surface.Resize(windows::Graphics::SizeInt32 {
-                Width: shadow_w as i32,
-                Height: shadow_h as i32,
-            })?;
-            self.shadow_visual
-                .SetSize(Vector2::new(shadow_w, shadow_h))?;
-            self.shadow_visual.SetOffset(Vector3::new(
-                -metrics.shadow_pad_px,
-                -metrics.shadow_pad_px + 5.0 * metrics.scale,
-                0.0,
-            ))?;
+            if size_changed {
+                self.shadow_surface.Resize(windows::Graphics::SizeInt32 {
+                    Width: shadow_w as i32,
+                    Height: shadow_h as i32,
+                })?;
+                self.shadow_visual
+                    .SetSize(Vector2::new(shadow_w, shadow_h))?;
+                self.shadow_visual.SetOffset(Vector3::new(
+                    -metrics.shadow_pad_px,
+                    -metrics.shadow_pad_px + 5.0 * metrics.scale,
+                    0.0,
+                ))?;
+            }
 
             self.glass_container
                 .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
             self.clip_geometry
                 .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
-            let r_px = PILL_CORNER_RADIUS_DP * metrics.scale;
+            let r_px = corner_radius_dp * metrics.scale;
             self.clip_geometry.SetCornerRadius(Vector2::new(r_px, r_px))?;
 
-            self.backdrop_visual
-                .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
-            self.ui_surface.Resize(windows::Graphics::SizeInt32 {
-                Width: metrics.pill_w_px as i32,
-                Height: metrics.pill_h_px as i32,
-            })?;
-            self.ui_visual
-                .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
+            if size_changed {
+                self.backdrop_visual
+                    .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
+                self.ui_surface.Resize(windows::Graphics::SizeInt32 {
+                    Width: metrics.pill_w_px as i32,
+                    Height: metrics.pill_h_px as i32,
+                })?;
+                self.ui_visual
+                    .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
+            }
 
             let _ = self.redraw_shadow();
         }
@@ -488,8 +505,8 @@ impl GlassCompositor {
                         right: pad + w + spread,
                         bottom: pad + h + spread + dy,
                     },
-                    radiusX: PILL_CORNER_RADIUS_DP + spread * 0.60,
-                    radiusY: PILL_CORNER_RADIUS_DP + spread * 0.60,
+                    radiusX: self.corner_radius_dp + spread * 0.60,
+                    radiusY: self.corner_radius_dp + spread * 0.60,
                 };
                 dc.FillRoundedRectangle(&rr, &brush);
             }

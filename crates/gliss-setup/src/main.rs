@@ -21,15 +21,18 @@ use windows::UI::Composition::{
 };
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_PROPERTIES1,
     D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_CAP_STYLE_ROUND,
     D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
-    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1StrokeStyle,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1CreateFactory, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -46,9 +49,14 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -82,6 +90,48 @@ use windows_numerics::{Matrix3x2, Vector2, Vector3};
 use crate::blur_effect::GaussianBlurEffect;
 
 static GLISS_EXE_PAYLOAD: &[u8] = include_bytes!(env!("GLISS_PAYLOAD_PATH"));
+static HEADER_ART_JPG: &[u8] = include_bytes!("../../../assets/gliss_installer_art.jpg");
+static ICON_128_PNG: &[u8] = include_bytes!("../../../assets/gliss_icon_128.png");
+
+struct DecodedImage {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+fn decode_embedded_image(bytes: &[u8]) -> Option<DecodedImage> {
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        frame.GetSize(&mut w, &mut h).ok()?;
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let stride = w * 4;
+        let mut bgra = vec![0u8; (stride * h) as usize];
+        conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+        Some(DecodedImage {
+            width: w,
+            height: h,
+            bgra,
+        })
+    }
+}
 
 const APP_NAME: &str = "Gliss";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -136,6 +186,8 @@ struct SetupUi {
     btn_fmt: IDWriteTextFormat,
     small_fmt: IDWriteTextFormat,
     round_stroke: ID2D1StrokeStyle,
+    header_art: Option<DecodedImage>,
+    icon_img: Option<DecodedImage>,
 
     already_installed: bool,
     start_with_windows: bool,
@@ -564,7 +616,7 @@ fn run_gui() -> Result<()> {
     // Layer 2a: Real live desktop Gaussian blur
     let backdrop_visual = compositor.CreateSpriteVisual()?;
     backdrop_visual.SetSize(Vector2::new(card_w_px, card_h_px))?;
-    let backdrop_brush = create_blur_brush(&compositor, 26.0 * scale);
+    let backdrop_brush = create_blur_brush(&compositor, 16.0 * scale);
     let has_live_backdrop = if let Some(ref b) = backdrop_brush {
         backdrop_visual.SetBrush(b).is_ok()
     } else {
@@ -660,6 +712,8 @@ fn run_gui() -> Result<()> {
 
     let already_installed = installed_exe_path().exists();
     let default_status = format!("Install path · {}", install_dir().display());
+    let header_art = decode_embedded_image(HEADER_ART_JPG);
+    let icon_img = decode_embedded_image(ICON_128_PNG);
 
     let ui = SetupUi {
         hwnd,
@@ -687,6 +741,8 @@ fn run_gui() -> Result<()> {
         btn_fmt,
         small_fmt,
         round_stroke,
+        header_art,
+        icon_img,
         already_installed,
         start_with_windows: true,
         launch_after: true,
@@ -795,69 +851,150 @@ impl SetupUi {
                 radiusY: CORNER_R_DP,
             };
 
-            // 1. Smoked obsidian frosted dark glass fill
+            // 1. Airy smoked frosted dark glass fill
             let base = dc.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
-                    r: 0.050,
-                    g: 0.056,
-                    b: 0.076,
-                    a: if self.has_live_backdrop { 0.72 } else { 0.95 },
+                    r: 0.042,
+                    g: 0.048,
+                    b: 0.068,
+                    a: if self.has_live_backdrop { 0.42 } else { 0.94 },
                 },
                 None,
             )?;
             dc.FillRoundedRectangle(&card_rr, &base);
 
-            // 2. Subtle emerald-mint glass aura radiating softly behind the hero emblem
-            let aura_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: accent.0,
-                        g: accent.1,
-                        b: accent.2,
-                        a: 0.16,
+            // 2. Flowing translucent emerald-pearl-indigo glass ribbons dissolving right into the frosted glass!
+            if let Some(ref art) = self.header_art {
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.55,
-                    color: D2D1_COLOR_F {
-                        r: accent.0,
-                        g: accent.1,
-                        b: accent.2,
-                        a: 0.04,
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                if let Ok(bmp) = dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: art.width,
+                        height: art.height,
                     },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: accent.0,
-                        g: accent.1,
-                        b: accent.2,
-                        a: 0.0,
-                    },
-                },
-            ];
-            let aura_col = dc.CreateGradientStopCollection(
-                &aura_stops,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_BUFFER_PRECISION_8BPC_UNORM,
-                D2D1_EXTEND_MODE_CLAMP,
-                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-            )?;
-            let aura_brush = dc.CreateRadialGradientBrush(
-                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                    center: Vector2::new(62.0, 76.0),
-                    gradientOriginOffset: Vector2::new(0.0, 0.0),
-                    radiusX: 220.0,
-                    radiusY: 145.0,
-                },
-                None,
-                &aura_col,
-            )?;
-            dc.FillRoundedRectangle(&card_rr, &aura_brush);
+                    Some(art.bgra.as_ptr() as *const _),
+                    art.width * 4,
+                    &props,
+                ) && let Ok(bmp_brush) = dc.CreateBitmapBrush(
+                    &bmp,
+                    Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                    }),
+                    None,
+                ) {
+                    let s_cover =
+                        (CARD_W_DP / art.width.max(1) as f32).max(230.0 / art.height.max(1) as f32);
+                    bmp_brush.SetTransform(&Matrix3x2 {
+                        M11: s_cover,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: s_cover,
+                        M31: 0.0,
+                        M32: -10.0,
+                    });
 
-            // 3. Delicate curved top glass sheen
+                    let fade_stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.56 },
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.52,
+                            color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.24 },
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.88,
+                            color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.04 },
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 },
+                        },
+                    ];
+                    let fade_col = dc.CreateGradientStopCollection(
+                        &fade_stops,
+                        D2D1_COLOR_SPACE_SRGB,
+                        D2D1_COLOR_SPACE_SRGB,
+                        D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                        D2D1_EXTEND_MODE_CLAMP,
+                        D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                    )?;
+                    let fade_brush = dc.CreateRadialGradientBrush(
+                        &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                            center: Vector2::new(74.0, 62.0),
+                            gradientOriginOffset: Vector2::new(-18.0, -14.0),
+                            radiusX: 340.0,
+                            radiusY: 220.0,
+                        },
+                        None,
+                        &fade_col,
+                    )?;
+                    let layer_params = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: card_rr.rect,
+                        geometricMask: std::mem::ManuallyDrop::new(None),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(Some(fade_brush.into())),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    dc.PushLayer(&layer_params, None);
+                    dc.FillRoundedRectangle(&card_rr, &bmp_brush);
+                    dc.PopLayer();
+                    std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
+                }
+            } else {
+                let aura_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F {
+                            r: accent.0,
+                            g: accent.1,
+                            b: accent.2,
+                            a: 0.16,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2D1_COLOR_F {
+                            r: accent.0,
+                            g: accent.1,
+                            b: accent.2,
+                            a: 0.0,
+                        },
+                    },
+                ];
+                let aura_col = dc.CreateGradientStopCollection(
+                    &aura_stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                )?;
+                let aura_brush = dc.CreateRadialGradientBrush(
+                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: Vector2::new(62.0, 76.0),
+                        gradientOriginOffset: Vector2::new(0.0, 0.0),
+                        radiusX: 220.0,
+                        radiusY: 145.0,
+                    },
+                    None,
+                    &aura_col,
+                )?;
+                dc.FillRoundedRectangle(&card_rr, &aura_brush);
+            }
+
+            // 3. Crisp curved top glass sheen
             let sheen_stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
@@ -865,7 +1002,7 @@ impl SetupUi {
                         r: 1.0,
                         g: 1.0,
                         b: 1.0,
-                        a: 0.072,
+                        a: 0.12,
                     },
                 },
                 D2D1_GRADIENT_STOP {
@@ -874,7 +1011,7 @@ impl SetupUi {
                         r: 1.0,
                         g: 1.0,
                         b: 1.0,
-                        a: 0.012,
+                        a: 0.024,
                     },
                 },
                 D2D1_GRADIENT_STOP {
@@ -934,18 +1071,18 @@ impl SetupUi {
                 None,
             )?;
 
-            // Small header 3-bar emblem
-            for (dx, hh) in [(-4.2f32, 3.6f32), (0.0, 6.2), (4.2, 4.6)] {
+            // Ascending 3-bar frosted emblem matching gliss_icon.png
+            for (dx, hh) in [(-4.4f32, 3.2f32), (0.0, 4.9), (4.4, 6.6)] {
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: 24.0 + dx - 1.2,
+                            left: 24.0 + dx - 1.25,
                             top: 22.0 - hh,
-                            right: 24.0 + dx + 1.2,
+                            right: 24.0 + dx + 1.25,
                             bottom: 22.0 + hh,
                         },
-                        radiusX: 1.2,
-                        radiusY: 1.2,
+                        radiusX: 1.25,
+                        radiusY: 1.25,
                     },
                     &accent_brush,
                 );
@@ -1072,51 +1209,70 @@ impl SetupUi {
                 }
             }
 
-            // 5. Hero section (Gliss frosted tile + title + tagline)
-            let tile_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 20.0,
-                    top: 52.0,
-                    right: 70.0,
-                    bottom: 102.0,
-                },
-                radiusX: 13.0,
-                radiusY: 13.0,
+            // 5. Hero section (real embedded obsidian-glass Gliss emblem + title + tagline)
+            let hero_rect = D2D_RECT_F {
+                left: 20.0,
+                top: 50.0,
+                right: 74.0,
+                bottom: 104.0,
             };
-            let tile_bg = dc.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.06,
-                },
-                None,
-            )?;
-            let tile_rim = dc.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.16,
-                },
-                None,
-            )?;
-            dc.FillRoundedRectangle(&tile_rr, &tile_bg);
-            dc.DrawRoundedRectangle(&tile_rr, &tile_rim, px, None);
-            for (dx, hh) in [(-8.5f32, 6.2f32), (0.0, 11.5), (8.5, 8.0)] {
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: 45.0 + dx - 2.2,
-                            top: 77.0 - hh,
-                            right: 45.0 + dx + 2.2,
-                            bottom: 77.0 + hh,
-                        },
-                        radiusX: 2.2,
-                        radiusY: 2.2,
+            let mut drew_icon = false;
+            if let Some(ref icon_img) = self.icon_img {
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
-                    &accent_brush,
-                );
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                if let Ok(bmp) = dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: icon_img.width,
+                        height: icon_img.height,
+                    },
+                    Some(icon_img.bgra.as_ptr() as *const _),
+                    icon_img.width * 4,
+                    &props,
+                ) {
+                    dc.DrawBitmap(
+                        &bmp,
+                        Some(&hero_rect),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                    drew_icon = true;
+                }
+            }
+            if !drew_icon {
+                let tile_rr = D2D1_ROUNDED_RECT {
+                    rect: hero_rect,
+                    radiusX: 13.0,
+                    radiusY: 13.0,
+                };
+                let tile_bg = dc.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.06,
+                    },
+                    None,
+                )?;
+                let tile_rim = dc.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.16,
+                    },
+                    None,
+                )?;
+                dc.FillRoundedRectangle(&tile_rr, &tile_bg);
+                dc.DrawRoundedRectangle(&tile_rr, &tile_rim, px, None);
             }
 
             self.draw_text(
@@ -1124,7 +1280,7 @@ impl SetupUi {
                 "Gliss",
                 &self.hero_fmt,
                 D2D_RECT_F {
-                    left: 84.0,
+                    left: 88.0,
                     top: 52.0,
                     right: CARD_W_DP - 20.0,
                     bottom: 80.0,
@@ -1141,7 +1297,7 @@ impl SetupUi {
                 subtitle,
                 &self.sub_fmt,
                 D2D_RECT_F {
-                    left: 84.0,
+                    left: 88.0,
                     top: 80.0,
                     right: CARD_W_DP - 20.0,
                     bottom: 100.0,
@@ -1163,10 +1319,10 @@ impl SetupUi {
             };
             let inner_bg = dc.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.04,
+                    r: 0.03,
+                    g: 0.04,
+                    b: 0.06,
+                    a: 0.22,
                 },
                 None,
             )?;
@@ -1175,7 +1331,7 @@ impl SetupUi {
                     r: 1.0,
                     g: 1.0,
                     b: 1.0,
-                    a: 0.09,
+                    a: 0.13,
                 },
                 None,
             )?;
@@ -1285,7 +1441,7 @@ impl SetupUi {
                         r: 1.0,
                         g: 1.0,
                         b: 1.0,
-                        a: 0.25,
+                        a: 0.35,
                     },
                 },
                 D2D1_GRADIENT_STOP {
@@ -1294,7 +1450,7 @@ impl SetupUi {
                         r: 1.0,
                         g: 1.0,
                         b: 1.0,
-                        a: 0.09,
+                        a: 0.14,
                     },
                 },
                 D2D1_GRADIENT_STOP {
@@ -1303,7 +1459,7 @@ impl SetupUi {
                         r: 1.0,
                         g: 1.0,
                         b: 1.0,
-                        a: 0.05,
+                        a: 0.09,
                     },
                 },
             ];
@@ -1440,19 +1596,46 @@ impl SetupUi {
             if checked {
                 let on_bg = dc.CreateSolidColorBrush(
                     &D2D1_COLOR_F {
-                        r: accent.0 * 0.85,
-                        g: accent.1 * 0.85,
-                        b: accent.2 * 0.85,
-                        a: 0.94,
+                        r: accent.0 * 0.65 + 0.20,
+                        g: accent.1 * 0.65 + 0.20,
+                        b: accent.2 * 0.65 + 0.20,
+                        a: 0.56,
+                    },
+                    None,
+                )?;
+                let on_rim = dc.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.34,
                     },
                     None,
                 )?;
                 dc.FillRoundedRectangle(&sw_rr, &on_bg);
+                dc.DrawRoundedRectangle(&sw_rr, &on_rim, 1.0, None);
+                let knob_glow = dc.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.22,
+                    },
+                    None,
+                )?;
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(sw_r.right - 10.0, cy),
+                        radiusX: 7.8,
+                        radiusY: 7.8,
+                    },
+                    &knob_glow,
+                );
                 let knob = dc.CreateSolidColorBrush(
                     &D2D1_COLOR_F {
-                        r: 0.05,
-                        g: 0.08,
-                        b: 0.08,
+                        r: 0.98,
+                        g: 0.99,
+                        b: 1.0,
                         a: 0.98,
                     },
                     None,

@@ -59,6 +59,9 @@ pub struct DecodedArtwork {
     pub height: u32,
     /// Premultiplied 32bpp BGRA pixels (`width * height * 4` bytes).
     pub bgra: Arc<Vec<u8>>,
+    /// Softly blurred & boosted 24x24 premultiplied BGRA cover bleed for flowing into frosted glass.
+    pub flow_dim: u32,
+    pub flow_bgra: Arc<Vec<u8>>,
     pub accent: AccentColor,
     /// Simple content hash to avoid redundant GPU texture uploads.
     pub hash: u64,
@@ -860,10 +863,14 @@ fn decode_thumbnail(
             .ok()?;
 
         let accent = extract_accent_color(&bgra, dst_w, dst_h);
+        let flow_dim = 24u32;
+        let flow_bgra = build_soft_flow_texture(&bgra, dst_w, dst_h, flow_dim);
         Some(DecodedArtwork {
             width: dst_w,
             height: dst_h,
             bgra: Arc::new(bgra),
+            flow_dim,
+            flow_bgra: Arc::new(flow_bgra),
             accent,
             hash,
         })
@@ -950,6 +957,89 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+/// Builds a silky, softly diffused small multi-color texture from the album artwork so its real
+/// color palette organically flows & melts into the see-through frosted glass with zero per-frame blur cost.
+fn build_soft_flow_texture(bgra: &[u8], src_w: u32, src_h: u32, dim: u32) -> Vec<u8> {
+    let n = dim as usize;
+    let mut grid = vec![[0.0f32; 3]; n * n];
+    if src_w == 0 || src_h == 0 {
+        return vec![0u8; n * n * 4];
+    }
+
+    // Area-average downsample into dim x dim RGB buffer.
+    for dy in 0..n {
+        let y0 = (dy * src_h as usize) / n;
+        let y1 = (((dy + 1) * src_h as usize) / n).max(y0 + 1).min(src_h as usize);
+        for dx in 0..n {
+            let x0 = (dx * src_w as usize) / n;
+            let x1 = (((dx + 1) * src_w as usize) / n).max(x0 + 1).min(src_w as usize);
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let mut cnt = 0.0f32;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let idx = (sy * src_w as usize + sx) * 4;
+                    b += bgra[idx] as f32 / 255.0;
+                    g += bgra[idx + 1] as f32 / 255.0;
+                    r += bgra[idx + 2] as f32 / 255.0;
+                    cnt += 1.0;
+                }
+            }
+            if cnt > 0.0 {
+                grid[dy * n + dx] = [r / cnt, g / cnt, b / cnt];
+            }
+        }
+    }
+
+    // 3-pass separable box blur ≈ smooth Gaussian diffusion across the 24x24 field.
+    let mut tmp = vec![[0.0f32; 3]; n * n];
+    for _ in 0..3 {
+        // Horizontal
+        for y in 0..n {
+            for x in 0..n {
+                let mut acc = [0.0f32; 3];
+                for k in -2i32..=2 {
+                    let sx = (x as i32 + k).clamp(0, n as i32 - 1) as usize;
+                    let c = grid[y * n + sx];
+                    acc[0] += c[0];
+                    acc[1] += c[1];
+                    acc[2] += c[2];
+                }
+                tmp[y * n + x] = [acc[0] * 0.2, acc[1] * 0.2, acc[2] * 0.2];
+            }
+        }
+        // Vertical
+        for y in 0..n {
+            for x in 0..n {
+                let mut acc = [0.0f32; 3];
+                for k in -2i32..=2 {
+                    let sy = (y as i32 + k).clamp(0, n as i32 - 1) as usize;
+                    let c = tmp[sy * n + x];
+                    acc[0] += c[0];
+                    acc[1] += c[1];
+                    acc[2] += c[2];
+                }
+                grid[y * n + x] = [acc[0] * 0.2, acc[1] * 0.2, acc[2] * 0.2];
+            }
+        }
+    }
+
+    // Slightly boost saturation & lift dark regions so album colors shimmer gently through dark glass.
+    let mut out = vec![0u8; n * n * 4];
+    for (i, &[mut r, mut g, mut b]) in grid.iter().enumerate() {
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = (lum + (r - lum) * 1.38).clamp(0.0, 1.0);
+        g = (lum + (g - lum) * 1.38).clamp(0.0, 1.0);
+        b = (lum + (b - lum) * 1.38).clamp(0.0, 1.0);
+        out[i * 4] = (b * 255.0 + 0.5) as u8;
+        out[i * 4 + 1] = (g * 255.0 + 0.5) as u8;
+        out[i * 4 + 2] = (r * 255.0 + 0.5) as u8;
+        out[i * 4 + 3] = 255;
+    }
+    out
 }
 
 #[cfg(test)]
