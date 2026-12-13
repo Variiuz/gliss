@@ -10,7 +10,10 @@ pub struct Config {
     pub display_duration_ms: u32,
     pub top_margin_dp: f32,
     pub show_time_remaining: bool,
+    pub animations: bool,
+    pub replace_volume_osd: bool,
     pub paused: bool,
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -22,7 +25,10 @@ impl Default for Config {
             display_duration_ms: 3200,
             top_margin_dp: 14.0,
             show_time_remaining: true,
+            animations: true,
+            replace_volume_osd: true,
             paused: false,
+            auto_update: true,
         }
     }
 }
@@ -106,9 +112,24 @@ impl Config {
                         cfg.show_time_remaining = b;
                     }
                 }
+                "animations" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.animations = b;
+                    }
+                }
+                "replace_volume_osd" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.replace_volume_osd = b;
+                    }
+                }
                 "paused" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.paused = b;
+                    }
+                }
+                "auto_update" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.auto_update = b;
                     }
                 }
                 _ => {}
@@ -120,7 +141,7 @@ impl Config {
     pub fn serialize(&self) -> String {
         format!(
             "# Gliss configuration — edit and save, or switch live in the Gliss Main Menu\r\n\
-             # Built-in themes: liquid-glass | glassed-og | windows-11 | frost-light\r\n\
+             # Built-in themes: liquid-glass | dynamic-notch | micro-pill | vinyl-deck | glassed-og | windows-11 | frost-light\r\n\
              # Add custom themes by dropping *.ini files into %APPDATA%\\Gliss\\themes\\\r\n\
              theme = {}\r\n\
              spotify_only = {}\r\n\
@@ -128,14 +149,20 @@ impl Config {
              display_duration_ms = {}\r\n\
              top_margin_dp = {:.0}\r\n\
              show_time_remaining = {}\r\n\
-             paused = {}\r\n",
+             animations = {}\r\n\
+             replace_volume_osd = {}\r\n\
+             paused = {}\r\n\
+             auto_update = {}\r\n",
             self.theme,
             self.spotify_only,
             self.click_through,
             self.display_duration_ms,
             self.top_margin_dp,
             self.show_time_remaining,
+            self.animations,
+            self.replace_volume_osd,
             self.paused,
+            self.auto_update,
         )
     }
 }
@@ -161,7 +188,10 @@ mod tests {
             display_duration_ms: 4500,
             top_margin_dp: 24.0,
             show_time_remaining: true,
+            animations: false,
+            replace_volume_osd: false,
             paused: true,
+            auto_update: false,
         };
         let serialized = cfg.serialize();
         let parsed = Config::parse(&serialized);

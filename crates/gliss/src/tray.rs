@@ -35,8 +35,15 @@ pub const CMD_AUTOSTART: u32 = 1005;
 pub const CMD_OPEN_CONFIG: u32 = 1006;
 pub const CMD_RELOAD_CONFIG: u32 = 1007;
 pub const CMD_OPEN_THEMES: u32 = 1008;
+pub const CMD_ANIMATIONS: u32 = 1009;
+pub const CMD_AUTO_UPDATE: u32 = 1010;
+pub const CMD_CHECK_UPDATE: u32 = 1011;
+pub const CMD_VOLUME_OSD: u32 = 1012;
 pub const CMD_QUIT: u32 = 1099;
 pub const CMD_THEME_BASE: u32 = 2000;
+pub const CMD_DURATION_BASE: u32 = 2100;
+
+pub const DURATION_PRESETS_MS: &[u32] = &[1500, 2000, 2500, 3200, 4000, 5000, 7000, 10000];
 
 /// Opts Win32 context menus into Windows 11 native dark theme via uxtheme ordinals 135 & 136.
 pub fn enable_native_dark_menus() {
@@ -60,9 +67,14 @@ pub fn enable_native_dark_menus() {
 pub struct TrayMenuState<'a> {
     pub status_line: &'a str,
     pub spotify_only: bool,
+    pub replace_volume_osd: bool,
     pub click_through: bool,
+    pub animations: bool,
     pub paused: bool,
     pub autostart: bool,
+    pub auto_update: bool,
+    pub display_duration_ms: u32,
+    pub update_menu_label: &'a str,
     pub active_theme_id: &'a str,
     pub themes: &'a [(String, String)],
 }
@@ -164,6 +176,26 @@ impl TrayIcon {
                 );
             }
 
+            if let Ok(dur_sub) = CreatePopupMenu() {
+                for (idx, &ms) in DURATION_PRESETS_MS.iter().enumerate() {
+                    let secs = ms as f32 / 1000.0;
+                    let text = if (secs - secs.round()).abs() < 0.05 {
+                        format!("{:.0} seconds", secs)
+                    } else {
+                        format!("{:.1} seconds", secs)
+                    };
+                    let label = to_wide(&text);
+                    let checked = state.display_duration_ms == ms;
+                    let _ = AppendMenuW(
+                        dur_sub,
+                        MF_STRING | check_flag(checked),
+                        (CMD_DURATION_BASE as usize) + idx,
+                        PCWSTR(label.as_ptr()),
+                    );
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, dur_sub.0 as usize, w!("Stay Duration"));
+            }
+
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(
                 menu,
@@ -173,9 +205,21 @@ impl TrayIcon {
             );
             let _ = AppendMenuW(
                 menu,
+                MF_STRING | check_flag(state.replace_volume_osd),
+                CMD_VOLUME_OSD as usize,
+                w!("Replace Volume OSD"),
+            );
+            let _ = AppendMenuW(
+                menu,
                 MF_STRING | check_flag(state.click_through),
                 CMD_CLICK_THROUGH as usize,
                 w!("Click-Through (Non-Obstructive)"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | check_flag(state.animations),
+                CMD_ANIMATIONS as usize,
+                w!("Animations"),
             );
             let _ = AppendMenuW(
                 menu,
@@ -189,8 +233,16 @@ impl TrayIcon {
                 CMD_AUTOSTART as usize,
                 w!("Start with Windows"),
             );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | check_flag(state.auto_update),
+                CMD_AUTO_UPDATE as usize,
+                w!("Auto-Update"),
+            );
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let upd_w = to_wide(state.update_menu_label);
+            let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE as usize, PCWSTR(upd_w.as_ptr()));
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,

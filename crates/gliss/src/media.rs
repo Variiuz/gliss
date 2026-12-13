@@ -615,7 +615,10 @@ fn poll_session(
     };
 
     let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
-    let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+    let raw_artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+    let raw_album_artist = props.AlbumArtist().map(|s| s.to_string()).unwrap_or_default();
+    let raw_subtitle = props.Subtitle().map(|s| s.to_string()).unwrap_or_default();
+    let artist = normalize_artists(&raw_artist, &raw_album_artist, &raw_subtitle);
     let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
 
     if title.trim().is_empty() {
@@ -777,6 +780,51 @@ pub fn is_same_track_restart(prev_pos_secs: f64, new_pos_secs: f64, is_playing: 
 }
 
 /// Formats remaining time cleanly with a minus prefix (`-2:14`, `-1:04:08`).
+pub fn normalize_artists(artist: &str, album_artist: &str, subtitle: &str) -> String {
+    fn clean_list(raw: &str) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for seg in raw.split(';') {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        }
+        parts.join(", ")
+    }
+
+    let a = clean_list(artist);
+    let aa = clean_list(album_artist);
+    let sub = subtitle.trim();
+
+    let mut base = if a.is_empty() {
+        if !aa.is_empty() { aa } else { sub.to_string() }
+    } else if !aa.is_empty()
+        && aa.len() > a.len()
+        && aa.to_ascii_lowercase().contains(&a.to_ascii_lowercase())
+    {
+        aa
+    } else {
+        a
+    };
+
+    if !sub.is_empty() {
+        let sub_low = sub.to_ascii_lowercase();
+        let base_low = base.to_ascii_lowercase();
+        let looks_like_feat = sub_low.contains("feat")
+            || sub_low.contains("ft.")
+            || sub_low.starts_with("with ");
+        if looks_like_feat && !base_low.contains(&sub_low) {
+            if base.is_empty() {
+                base = sub.to_string();
+            } else {
+                base = format!("{base} · {sub}");
+            }
+        }
+    }
+
+    base
+}
+
 pub fn format_time_remaining(remaining_secs: f64) -> String {
     let total = remaining_secs.ceil().max(0.0) as u64;
     let hours = total / 3600;
@@ -786,6 +834,19 @@ pub fn format_time_remaining(remaining_secs: f64) -> String {
         format!("-{}:{:02}:{:02}", hours, mins, secs)
     } else {
         format!("-{}:{:02}", mins, secs)
+    }
+}
+
+/// Formats elapsed playback time cleanly (`1:14`, `1:04:08`).
+pub fn format_time_elapsed(elapsed_secs: f64) -> String {
+    let total = elapsed_secs.floor().max(0.0) as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{}:{:02}:{:02}", hours, mins, secs)
+    } else {
+        format!("{}:{:02}", mins, secs)
     }
 }
 
@@ -1045,6 +1106,26 @@ fn build_soft_flow_texture(bgra: &[u8], src_w: u32, src_h: u32, dim: u32) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_multi_artist_and_feature_credits() {
+        assert_eq!(
+            normalize_artists("The Weeknd; Playboi Carti; Madonna", "The Weeknd", ""),
+            "The Weeknd, Playboi Carti, Madonna"
+        );
+        assert_eq!(
+            normalize_artists("Metro Boomin", "Metro Boomin, Future, Kendrick Lamar", ""),
+            "Metro Boomin, Future, Kendrick Lamar"
+        );
+        assert_eq!(
+            normalize_artists("Daft Punk", "Daft Punk", "feat. Pharrell Williams"),
+            "Daft Punk · feat. Pharrell Williams"
+        );
+        assert_eq!(
+            normalize_artists("Travis Scott, SZA, Future", "Travis Scott", ""),
+            "Travis Scott, SZA, Future"
+        );
+    }
 
     #[test]
     fn formats_time_remaining_cleanly() {

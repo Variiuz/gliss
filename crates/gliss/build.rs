@@ -19,7 +19,7 @@ fn main() {
     let manifest_path = out_dir.join("gliss.manifest");
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.2.0.0" processorArchitecture="*" name="Gliss.Desktop" type="win32"/>
+  <assemblyIdentity version="0.3.0.0" processorArchitecture="*" name="Gliss.Desktop" type="win32"/>
   <description>Gliss - Minimal Frosted Glass Now Playing Fly-In</description>
   <dependency>
     <dependentAssembly>

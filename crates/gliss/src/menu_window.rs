@@ -42,9 +42,10 @@ use crate::config::Config;
 use crate::media::{AccentColor, DecodedArtwork, TrackSnapshot, format_time_remaining};
 use crate::monitor::TargetMonitor;
 use crate::theme::Theme;
+use crate::updater::UpdateStatus;
 
-pub const MENU_W_DP: f32 = 372.0;
-pub const MENU_H_DP: f32 = 498.0;
+pub const MENU_W_DP: f32 = 382.0;
+pub const MENU_H_DP: f32 = 622.0;
 pub const MENU_SHADOW_PAD_DP: f32 = 24.0;
 pub const TITLEBAR_H_DP: f32 = 42.0;
 
@@ -58,13 +59,18 @@ pub enum MenuHit {
     MediaNext,
     ThemePrev,
     ThemeNext,
+    DurationPrev,
+    DurationNext,
     ToggleSpotifyOnly,
+    ToggleVolumeOsd,
     ToggleClickThrough,
+    ToggleAnimations,
     ToggleTimeRemaining,
-    TogglePaused,
     ToggleAutostart,
+    ToggleAutoUpdate,
     ActionPreview,
     ActionThemesFolder,
+    ActionUpdate,
     ActionQuit,
 }
 
@@ -258,28 +264,28 @@ impl MenuWindowRenderer {
             &dwrite,
             w!("Segoe UI Variable Text"),
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            12.4,
+            12.2,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let row_sub_fmt = make_fmt(
             &dwrite,
             w!("Segoe UI Variable Text"),
             DWRITE_FONT_WEIGHT_NORMAL,
-            10.5,
+            10.3,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let pill_val_fmt = make_fmt(
             &dwrite,
             w!("Segoe UI Variable Text"),
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            11.4,
+            11.2,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let btn_fmt = make_fmt(
             &dwrite,
             w!("Segoe UI Variable Text"),
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            12.0,
+            11.6,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let tabular_typo = unsafe {
@@ -438,12 +444,20 @@ impl MenuWindowRenderer {
         if hit(rect_theme_next(), x, y) || hit(rect_theme_row(), x, y) {
             return Some(MenuHit::ThemeNext);
         }
+        if hit(rect_dur_prev(), x, y) {
+            return Some(MenuHit::DurationPrev);
+        }
+        if hit(rect_dur_next(), x, y) || hit(rect_dur_row(), x, y) {
+            return Some(MenuHit::DurationNext);
+        }
         for (idx, zone) in [
             MenuHit::ToggleSpotifyOnly,
+            MenuHit::ToggleVolumeOsd,
             MenuHit::ToggleClickThrough,
+            MenuHit::ToggleAnimations,
             MenuHit::ToggleTimeRemaining,
-            MenuHit::TogglePaused,
             MenuHit::ToggleAutostart,
+            MenuHit::ToggleAutoUpdate,
         ]
         .into_iter()
         .enumerate()
@@ -458,6 +472,9 @@ impl MenuWindowRenderer {
         if hit(rect_btn_themes(), x, y) {
             return Some(MenuHit::ActionThemesFolder);
         }
+        if hit(rect_btn_update(), x, y) {
+            return Some(MenuHit::ActionUpdate);
+        }
         if hit(rect_btn_quit(), x, y) {
             return Some(MenuHit::ActionQuit);
         }
@@ -471,6 +488,7 @@ impl MenuWindowRenderer {
         config: &Config,
         theme: &Theme,
         autostart_on: bool,
+        update_status: &UpdateStatus,
         hovered: Option<MenuHit>,
         pressed: Option<MenuHit>,
         now: Instant,
@@ -488,7 +506,17 @@ impl MenuWindowRenderer {
             ));
         }
 
-        let res = self.draw_contents(&dc, track, config, theme, autostart_on, hovered, pressed, now);
+        let res = self.draw_contents(
+            &dc,
+            track,
+            config,
+            theme,
+            autostart_on,
+            update_status,
+            hovered,
+            pressed,
+            now,
+        );
         unsafe {
             let _ = interop.EndDraw();
         }
@@ -503,6 +531,7 @@ impl MenuWindowRenderer {
         config: &Config,
         theme: &Theme,
         autostart_on: bool,
+        update_status: &UpdateStatus,
         hovered: Option<MenuHit>,
         pressed: Option<MenuHit>,
         now: Instant,
@@ -515,12 +544,7 @@ impl MenuWindowRenderer {
         let corner_r = theme.menu_corner_radius;
 
         unsafe {
-            dc.Clear(Some(&D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }));
+            dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
             let card_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -533,7 +557,6 @@ impl MenuWindowRenderer {
                 radiusY: corner_r,
             };
 
-            // 1. Theme translucent glass base
             let base_alpha = if self.has_live_backdrop {
                 theme.menu_tint_alpha
             } else {
@@ -542,7 +565,6 @@ impl MenuWindowRenderer {
             let base = dc.CreateSolidColorBrush(&theme.tint_color(base_alpha), None)?;
             dc.FillRoundedRectangle(&card_rr, &base);
 
-            // 2. Real multi-color album art flowing into the glass (when enabled by theme)
             self.ensure_artwork_bitmaps(dc, track.and_then(|t| t.artwork.as_ref()))?;
             if theme.album_flow
                 && theme.album_flow_opacity > 0.01
@@ -562,7 +584,7 @@ impl MenuWindowRenderer {
                     None,
                 )?;
                 let flow_w = MENU_W_DP * 0.90;
-                let flow_h = 240.0f32;
+                let flow_h = 250.0f32;
                 flow_brush.SetTransform(&Matrix3x2 {
                     M11: flow_w / flow_dim,
                     M12: 0.0,
@@ -574,22 +596,10 @@ impl MenuWindowRenderer {
 
                 let op = theme.album_flow_opacity;
                 let mask_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: op },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.45,
-                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: op * 0.42 },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.80,
-                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: op * 0.08 },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 },
-                    },
+                    D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: op } },
+                    D2D1_GRADIENT_STOP { position: 0.45, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: op * 0.42 } },
+                    D2D1_GRADIENT_STOP { position: 0.80, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: op * 0.08 } },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
                 ];
                 let mask_col = dc.CreateGradientStopCollection(
                     &mask_stops,
@@ -626,21 +636,11 @@ impl MenuWindowRenderer {
                 let aura_stops = [
                     D2D1_GRADIENT_STOP {
                         position: 0.0,
-                        color: D2D1_COLOR_F {
-                            r: accent.r,
-                            g: accent.g,
-                            b: accent.b,
-                            a: theme.album_aura_opacity,
-                        },
+                        color: D2D1_COLOR_F { r: accent.r, g: accent.g, b: accent.b, a: theme.album_aura_opacity },
                     },
                     D2D1_GRADIENT_STOP {
                         position: 1.0,
-                        color: D2D1_COLOR_F {
-                            r: accent.r,
-                            g: accent.g,
-                            b: accent.b,
-                            a: 0.0,
-                        },
+                        color: D2D1_COLOR_F { r: accent.r, g: accent.g, b: accent.b, a: 0.0 },
                     },
                 ];
                 let aura_col = dc.CreateGradientStopCollection(
@@ -664,36 +664,11 @@ impl MenuWindowRenderer {
                 dc.FillRoundedRectangle(&card_rr, &aura_brush);
             }
 
-            // 3. Top crystal sheen
             if theme.sheen_alpha > 0.005 {
                 let sheen_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: theme.sheen_alpha * 0.85,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.25,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: theme.sheen_alpha * 0.16,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.0,
-                        },
-                    },
+                    D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: theme.sheen_alpha * 0.85 } },
+                    D2D1_GRADIENT_STOP { position: 0.25, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: theme.sheen_alpha * 0.16 } },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
                 ];
                 let sheen_col = dc.CreateGradientStopCollection(
                     &sheen_stops,
@@ -714,48 +689,24 @@ impl MenuWindowRenderer {
                 dc.FillRoundedRectangle(&card_rr, &sheen_brush);
             }
 
-            // 4. Custom Frameless Title Bar
             self.draw_titlebar(dc, accent, theme, hovered, pressed)?;
-
-            // 5. Live Now Playing Glass Card
             self.draw_now_playing_card(dc, track, accent, theme, hovered, pressed, now, m.scale)?;
+            self.draw_settings_card(
+                dc,
+                config,
+                theme,
+                autostart_on,
+                update_status,
+                accent,
+                hovered,
+            )?;
+            self.draw_footer(dc, accent, theme, update_status, hovered, pressed)?;
 
-            // 6. Theme + Toggle Settings Card
-            self.draw_settings_card(dc, config, theme, autostart_on, accent, hovered)?;
-
-            // 7. Footer Action Row
-            self.draw_footer(dc, accent, theme, hovered, pressed)?;
-
-            // 8. Crisp 1px top-lit specular outer rim
             let px = 1.0 / m.scale;
             let rim_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: theme.rim_top_alpha,
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.45,
-                    color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: (theme.rim_top_alpha + theme.rim_bottom_alpha) * 0.36,
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: theme.rim_bottom_alpha,
-                    },
-                },
+                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: theme.rim_top_alpha } },
+                D2D1_GRADIENT_STOP { position: 0.45, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: (theme.rim_top_alpha + theme.rim_bottom_alpha) * 0.36 } },
+                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: theme.rim_bottom_alpha } },
             ];
             let rim_col = dc.CreateGradientStopCollection(
                 &rim_stops,
@@ -804,32 +755,20 @@ impl MenuWindowRenderer {
         unsafe {
             let bar_fg = dc.CreateSolidColorBrush(
                 &if theme.is_light {
-                    D2D1_COLOR_F {
-                        r: accent.r * 0.72,
-                        g: accent.g * 0.72,
-                        b: accent.b * 0.72,
-                        a: 0.96,
-                    }
+                    D2D1_COLOR_F { r: accent.r * 0.72, g: accent.g * 0.72, b: accent.b * 0.72, a: 0.96 }
                 } else {
-                    D2D1_COLOR_F {
-                        r: accent.r * 0.45 + 0.55,
-                        g: accent.g * 0.45 + 0.55,
-                        b: accent.b * 0.45 + 0.55,
-                        a: 0.96,
-                    }
+                    D2D1_COLOR_F { r: accent.r * 0.45 + 0.55, g: accent.g * 0.45 + 0.55, b: accent.b * 0.45 + 0.55, a: 0.96 }
                 },
                 None,
             )?;
-            let cx = 24.0f32;
-            let cy = 22.0f32;
             for (dx, hh) in [(-4.4f32, 3.2f32), (0.0, 4.9), (4.4, 6.6)] {
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: cx + dx - 1.25,
-                            top: cy - hh,
-                            right: cx + dx + 1.25,
-                            bottom: cy + hh,
+                            left: 24.0 + dx - 1.25,
+                            top: 22.0 - hh,
+                            right: 24.0 + dx + 1.25,
+                            bottom: 22.0 + hh,
                         },
                         radiusX: 1.25,
                         radiusY: 1.25,
@@ -843,33 +782,16 @@ impl MenuWindowRenderer {
                 dc,
                 "Gliss",
                 &self.titlebar_fmt,
-                D2D_RECT_F {
-                    left: 38.0,
-                    top: 10.0,
-                    right: 84.0,
-                    bottom: 34.0,
-                },
+                D2D_RECT_F { left: 38.0, top: 10.0, right: 84.0, bottom: 34.0 },
                 &primary,
                 false,
                 theme.text_shadow_alpha * 0.5,
             )?;
 
-            let pill_bg = dc.CreateSolidColorBrush(
-                &surface_tint(theme, 0.08),
-                None,
-            )?;
+            let pill_bg = dc.CreateSolidColorBrush(&surface_tint(theme, 0.08), None)?;
             let pill_rim = dc.CreateSolidColorBrush(&surface_stroke(theme, 0.14), None)?;
-            let badge_rect = D2D_RECT_F {
-                left: 76.0,
-                top: 14.0,
-                right: 116.0,
-                bottom: 30.0,
-            };
-            let badge_rr = D2D1_ROUNDED_RECT {
-                rect: badge_rect,
-                radiusX: 8.0,
-                radiusY: 8.0,
-            };
+            let badge_rect = D2D_RECT_F { left: 76.0, top: 14.0, right: 118.0, bottom: 30.0 };
+            let badge_rr = D2D1_ROUNDED_RECT { rect: badge_rect, radiusX: 8.0, radiusY: 8.0 };
             dc.FillRoundedRectangle(&badge_rr, &pill_bg);
             dc.DrawRoundedRectangle(&badge_rr, &pill_rim, 0.8, None);
             let muted = dc.CreateSolidColorBrush(&theme.secondary_color(0.92), None)?;
@@ -891,24 +813,12 @@ impl MenuWindowRenderer {
                 let prs = pressed == Some(kind);
                 if hov || prs {
                     let bg_col = if is_close {
-                        D2D1_COLOR_F {
-                            r: 0.85,
-                            g: 0.25,
-                            b: 0.28,
-                            a: if prs { 0.42 } else { 0.28 },
-                        }
+                        D2D1_COLOR_F { r: 0.85, g: 0.25, b: 0.28, a: if prs { 0.42 } else { 0.28 } }
                     } else {
                         surface_tint(theme, if prs { 0.18 } else { 0.12 })
                     };
                     let bg = dc.CreateSolidColorBrush(&bg_col, None)?;
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: r,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
-                        },
-                        &bg,
-                    );
+                    dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, &bg);
                 }
                 let glyph = dc.CreateSolidColorBrush(
                     &theme.primary_color(if hov || prs { 0.98 } else { 0.72 }),
@@ -917,28 +827,10 @@ impl MenuWindowRenderer {
                 let gx = (r.left + r.right) * 0.5;
                 let gy = (r.top + r.bottom) * 0.5;
                 if is_close {
-                    dc.DrawLine(
-                        Vector2::new(gx - 4.0, gy - 4.0),
-                        Vector2::new(gx + 4.0, gy + 4.0),
-                        &glyph,
-                        1.35,
-                        Some(&self.round_stroke),
-                    );
-                    dc.DrawLine(
-                        Vector2::new(gx + 4.0, gy - 4.0),
-                        Vector2::new(gx - 4.0, gy + 4.0),
-                        &glyph,
-                        1.35,
-                        Some(&self.round_stroke),
-                    );
+                    dc.DrawLine(Vector2::new(gx - 4.0, gy - 4.0), Vector2::new(gx + 4.0, gy + 4.0), &glyph, 1.35, Some(&self.round_stroke));
+                    dc.DrawLine(Vector2::new(gx + 4.0, gy - 4.0), Vector2::new(gx - 4.0, gy + 4.0), &glyph, 1.35, Some(&self.round_stroke));
                 } else {
-                    dc.DrawLine(
-                        Vector2::new(gx - 4.5, gy),
-                        Vector2::new(gx + 4.5, gy),
-                        &glyph,
-                        1.35,
-                        Some(&self.round_stroke),
-                    );
+                    dc.DrawLine(Vector2::new(gx - 4.5, gy), Vector2::new(gx + 4.5, gy), &glyph, 1.35, Some(&self.round_stroke));
                 }
             }
         }
@@ -957,18 +849,9 @@ impl MenuWindowRenderer {
         now: Instant,
         scale: f32,
     ) -> Result<()> {
-        let card = D2D_RECT_F {
-            left: 14.0,
-            top: 46.0,
-            right: MENU_W_DP - 14.0,
-            bottom: 132.0,
-        };
+        let card = D2D_RECT_F { left: 14.0, top: 46.0, right: MENU_W_DP - 14.0, bottom: 132.0 };
         let card_r = (theme.menu_corner_radius * 0.70).clamp(6.0, 14.0);
-        let rr = D2D1_ROUNDED_RECT {
-            rect: card,
-            radiusX: card_r,
-            radiusY: card_r,
-        };
+        let rr = D2D1_ROUNDED_RECT { rect: card, radiusX: card_r, radiusY: card_r };
 
         unsafe {
             let bg = dc.CreateSolidColorBrush(&inner_card_bg(theme), None)?;
@@ -983,25 +866,14 @@ impl MenuWindowRenderer {
                 bottom: card.top + 65.0,
             };
             let art_corner = (card_r * 0.85).clamp(5.0, 12.0);
-            self.draw_art(
-                dc,
-                art_r,
-                track.and_then(|t| t.artwork.as_ref()),
-                accent,
-                art_corner,
-                scale,
-            )?;
+            self.draw_art(dc, art_r, track.and_then(|t| t.artwork.as_ref()), accent, art_corner, scale)?;
 
             let text_left = art_r.right + 12.0;
             let text_right = card.right - 12.0;
-
             let primary = dc.CreateSolidColorBrush(&theme.primary_color(0.98), None)?;
             let muted = dc.CreateSolidColorBrush(&theme.secondary_color(0.92), None)?;
 
-            let title = track
-                .map(|t| t.title.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Nothing Playing");
+            let title = track.map(|t| t.title.as_str()).filter(|s| !s.is_empty()).unwrap_or("Nothing Playing");
             let artist = match track {
                 Some(t) if !t.is_playing && !t.artist.is_empty() => format!("{} · Paused", t.artist),
                 Some(t) if !t.artist.is_empty() => t.artist.clone(),
@@ -1013,12 +885,7 @@ impl MenuWindowRenderer {
                 dc,
                 title,
                 &self.track_title_fmt,
-                D2D_RECT_F {
-                    left: text_left,
-                    top: card.top + 10.0,
-                    right: rect_media_prev().left - 6.0,
-                    bottom: card.top + 29.0,
-                },
+                D2D_RECT_F { left: text_left, top: card.top + 10.0, right: rect_media_prev().left - 6.0, bottom: card.top + 29.0 },
                 &primary,
                 false,
                 theme.text_shadow_alpha * 0.65,
@@ -1027,12 +894,7 @@ impl MenuWindowRenderer {
                 dc,
                 &artist,
                 &self.track_artist_fmt,
-                D2D_RECT_F {
-                    left: text_left,
-                    top: card.top + 28.0,
-                    right: rect_media_prev().left - 6.0,
-                    bottom: card.top + 44.0,
-                },
+                D2D_RECT_F { left: text_left, top: card.top + 28.0, right: rect_media_prev().left - 6.0, bottom: card.top + 44.0 },
                 &muted,
                 false,
                 theme.text_shadow_alpha * 0.5,
@@ -1047,25 +909,11 @@ impl MenuWindowRenderer {
                 let hov = hovered == Some(kind);
                 let prs = pressed == Some(kind);
                 if hov || prs {
-                    let hbg = dc.CreateSolidColorBrush(
-                        &surface_tint(theme, if prs { 0.22 } else { 0.13 }),
-                        None,
-                    )?;
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: r,
-                            radiusX: 7.0,
-                            radiusY: 7.0,
-                        },
-                        &hbg,
-                    );
+                    let hbg = dc.CreateSolidColorBrush(&surface_tint(theme, if prs { 0.22 } else { 0.13 }), None)?;
+                    dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 }, &hbg);
                 }
                 let fg = dc.CreateSolidColorBrush(
-                    &theme.primary_color(if hov || kind == MenuHit::MediaPlayPause {
-                        0.96
-                    } else {
-                        0.76
-                    }),
+                    &theme.primary_color(if hov || kind == MenuHit::MediaPlayPause { 0.96 } else { 0.76 }),
                     None,
                 )?;
                 let cx = (r.left + r.right) * 0.5;
@@ -1074,24 +922,13 @@ impl MenuWindowRenderer {
                     MenuHit::MediaPrev => {
                         dc.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: cx - 4.6,
-                                    top: cy - 4.0,
-                                    right: cx - 3.2,
-                                    bottom: cy + 4.0,
-                                },
+                                rect: D2D_RECT_F { left: cx - 4.6, top: cy - 4.0, right: cx - 3.2, bottom: cy + 4.0 },
                                 radiusX: 0.7,
                                 radiusY: 0.7,
                             },
                             &fg,
                         );
-                        self.fill_tri(
-                            dc,
-                            Vector2::new(cx - 2.3, cy),
-                            Vector2::new(cx + 4.2, cy - 4.2),
-                            Vector2::new(cx + 4.2, cy + 4.2),
-                            &fg,
-                        )?;
+                        self.fill_tri(dc, Vector2::new(cx - 2.3, cy), Vector2::new(cx + 4.2, cy - 4.2), Vector2::new(cx + 4.2, cy + 4.2), &fg)?;
                     }
                     MenuHit::MediaPlayPause => {
                         if is_playing {
@@ -1100,12 +937,7 @@ impl MenuWindowRenderer {
                             for dx in [-3.0f32, 3.0f32] {
                                 dc.FillRoundedRectangle(
                                     &D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: ix + dx - 1.25,
-                                            top: iy - 5.0,
-                                            right: ix + dx + 1.25,
-                                            bottom: iy + 5.0,
-                                        },
+                                        rect: D2D_RECT_F { left: ix + dx - 1.25, top: iy - 5.0, right: ix + dx + 1.25, bottom: iy + 5.0 },
                                         radiusX: 1.0,
                                         radiusY: 1.0,
                                     },
@@ -1113,31 +945,14 @@ impl MenuWindowRenderer {
                                 );
                             }
                         } else {
-                            self.fill_tri(
-                                dc,
-                                Vector2::new(cx - 3.0, cy - 4.8),
-                                Vector2::new(cx + 4.6, cy),
-                                Vector2::new(cx - 3.0, cy + 4.8),
-                                &fg,
-                            )?;
+                            self.fill_tri(dc, Vector2::new(cx - 3.0, cy - 4.8), Vector2::new(cx + 4.6, cy), Vector2::new(cx - 3.0, cy + 4.8), &fg)?;
                         }
                     }
                     MenuHit::MediaNext => {
-                        self.fill_tri(
-                            dc,
-                            Vector2::new(cx - 4.2, cy - 4.2),
-                            Vector2::new(cx + 2.3, cy),
-                            Vector2::new(cx - 4.2, cy + 4.2),
-                            &fg,
-                        )?;
+                        self.fill_tri(dc, Vector2::new(cx - 4.2, cy - 4.2), Vector2::new(cx + 2.3, cy), Vector2::new(cx - 4.2, cy + 4.2), &fg)?;
                         dc.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: cx + 3.2,
-                                    top: cy - 4.0,
-                                    right: cx + 4.6,
-                                    bottom: cy + 4.0,
-                                },
+                                rect: D2D_RECT_F { left: cx + 3.2, top: cy - 4.0, right: cx + 4.6, bottom: cy + 4.0 },
                                 radiusX: 0.7,
                                 radiusY: 0.7,
                             },
@@ -1161,12 +976,7 @@ impl MenuWindowRenderer {
             let track_bg = dc.CreateSolidColorBrush(&surface_tint(theme, 0.16), None)?;
             dc.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: text_left,
-                        top: bar_y - bar_h * 0.5,
-                        right: bar_right,
-                        bottom: bar_y + bar_h * 0.5,
-                    },
+                    rect: D2D_RECT_F { left: text_left, top: bar_y - bar_h * 0.5, right: bar_right, bottom: bar_y + bar_h * 0.5 },
                     radiusX: bar_h * 0.5,
                     radiusY: bar_h * 0.5,
                 },
@@ -1188,12 +998,7 @@ impl MenuWindowRenderer {
                     )?;
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: text_left,
-                                top: bar_y - bar_h * 0.5,
-                                right: text_left + fw,
-                                bottom: bar_y + bar_h * 0.5,
-                            },
+                            rect: D2D_RECT_F { left: text_left, top: bar_y - bar_h * 0.5, right: text_left + fw, bottom: bar_y + bar_h * 0.5 },
                             radiusX: bar_h * 0.5,
                             radiusY: bar_h * 0.5,
                         },
@@ -1201,30 +1006,15 @@ impl MenuWindowRenderer {
                     );
                     if theme.progress_dot {
                         let hx = (text_left + fw).clamp(text_left + 2.0, bar_right - 2.0);
-                        let dot = dc.CreateSolidColorBrush(
-                            &theme.primary_color(if t.is_playing { 0.96 } else { 0.60 }),
-                            None,
-                        )?;
-                        dc.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: Vector2::new(hx, bar_y),
-                                radiusX: 2.3,
-                                radiusY: 2.3,
-                            },
-                            &dot,
-                        );
+                        let dot = dc.CreateSolidColorBrush(&theme.primary_color(if t.is_playing { 0.96 } else { 0.60 }), None)?;
+                        dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(hx, bar_y), radiusX: 2.3, radiusY: 2.3 }, &dot);
                     }
                 }
                 self.draw_text(
                     dc,
                     &rem_str,
                     &self.time_fmt,
-                    D2D_RECT_F {
-                        left: bar_right + 4.0,
-                        top: bar_y - 7.5,
-                        right: text_right,
-                        bottom: bar_y + 7.0,
-                    },
+                    D2D_RECT_F { left: bar_right + 4.0, top: bar_y - 7.5, right: text_right, bottom: bar_y + 7.0 },
                     &muted,
                     true,
                     0.0,
@@ -1234,196 +1024,86 @@ impl MenuWindowRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_settings_card(
         &self,
         dc: &ID2D1DeviceContext,
         config: &Config,
         theme: &Theme,
         autostart_on: bool,
+        update_status: &UpdateStatus,
         accent: AccentColor,
         hovered: Option<MenuHit>,
     ) -> Result<()> {
-        let card = D2D_RECT_F {
-            left: 14.0,
-            top: 144.0,
-            right: MENU_W_DP - 14.0,
-            bottom: 436.0,
-        };
+        let card = D2D_RECT_F { left: 14.0, top: 142.0, right: MENU_W_DP - 14.0, bottom: 560.0 };
         let card_r = (theme.menu_corner_radius * 0.70).clamp(6.0, 14.0);
-        let rr = D2D1_ROUNDED_RECT {
-            rect: card,
-            radiusX: card_r,
-            radiusY: card_r,
-        };
+        let rr = D2D1_ROUNDED_RECT { rect: card, radiusX: card_r, radiusY: card_r };
+        let px = 1.0 / self.metrics.scale;
 
         unsafe {
             let bg = dc.CreateSolidColorBrush(&inner_card_bg(theme), None)?;
             let rim = dc.CreateSolidColorBrush(&surface_stroke(theme, 0.13), None)?;
             dc.FillRoundedRectangle(&rr, &bg);
-            dc.DrawRoundedRectangle(&rr, &rim, 1.0 / self.metrics.scale, None);
+            dc.DrawRoundedRectangle(&rr, &rim, px, None);
 
             let primary = dc.CreateSolidColorBrush(&theme.primary_color(0.96), None)?;
             let sub = dc.CreateSolidColorBrush(&theme.secondary_color(0.88), None)?;
             let div = dc.CreateSolidColorBrush(&surface_stroke(theme, 0.08), None)?;
 
-            // Row 0: Live Theme Switcher (< Theme Name >)
-            let tr = rect_theme_row();
-            if matches!(hovered, Some(MenuHit::ThemePrev) | Some(MenuHit::ThemeNext)) {
-                let hbg = dc.CreateSolidColorBrush(&surface_tint(theme, 0.07), None)?;
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: tr.left + 4.0,
-                            top: tr.top + 3.0,
-                            right: tr.right - 4.0,
-                            bottom: tr.bottom - 3.0,
-                        },
-                        radiusX: 10.0,
-                        radiusY: 10.0,
-                    },
-                    &hbg,
-                );
-            }
-            self.draw_text(
-                dc,
-                "Theme",
-                &self.row_title_fmt,
-                D2D_RECT_F {
-                    left: tr.left + 14.0,
-                    top: tr.top + 8.0,
-                    right: tr.left + 155.0,
-                    bottom: tr.top + 26.0,
-                },
-                &primary,
-                false,
-                theme.text_shadow_alpha * 0.4,
-            )?;
+            // Row 0: Theme Stepper (< Liquid Glass >)
             let theme_sub = if theme.builtin {
-                "Built-in · drop *.ini for custom"
+                "Form & glass · drop *.ini for custom"
             } else {
                 "Custom user theme"
             };
-            self.draw_text(
+            self.draw_stepper_row(
                 dc,
+                rect_theme_row(),
+                rect_theme_prev(),
+                rect_theme_next(),
+                "Theme",
                 theme_sub,
-                &self.row_sub_fmt,
-                D2D_RECT_F {
-                    left: tr.left + 14.0,
-                    top: tr.top + 26.0,
-                    right: tr.left + 185.0,
-                    bottom: tr.top + 42.0,
-                },
-                &sub,
-                false,
-                0.0,
-            )?;
-
-            // Theme selector capsule (< Liquid Glass >)
-            let sel_r = D2D_RECT_F {
-                left: tr.right - 156.0,
-                top: tr.top + 11.0,
-                right: tr.right - 12.0,
-                bottom: tr.bottom - 11.0,
-            };
-            let sel_bg = dc.CreateSolidColorBrush(&surface_tint(theme, 0.11), None)?;
-            let sel_rim = dc.CreateSolidColorBrush(&surface_stroke(theme, 0.18), None)?;
-            let sel_rr = D2D1_ROUNDED_RECT {
-                rect: sel_r,
-                radiusX: 9.0,
-                radiusY: 9.0,
-            };
-            dc.FillRoundedRectangle(&sel_rr, &sel_bg);
-            dc.DrawRoundedRectangle(&sel_rr, &sel_rim, 1.0 / self.metrics.scale, None);
-
-            // Arrows + Theme Name
-            for (kind, arrow_r, is_left) in [
-                (MenuHit::ThemePrev, rect_theme_prev(), true),
-                (MenuHit::ThemeNext, rect_theme_next(), false),
-            ] {
-                if hovered == Some(kind) {
-                    let abg = dc.CreateSolidColorBrush(&surface_tint(theme, 0.16), None)?;
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: arrow_r,
-                            radiusX: 7.0,
-                            radiusY: 7.0,
-                        },
-                        &abg,
-                    );
-                }
-                let ax = (arrow_r.left + arrow_r.right) * 0.5;
-                let ay = (arrow_r.top + arrow_r.bottom) * 0.5;
-                let dx = if is_left { 2.2f32 } else { -2.2f32 };
-                dc.DrawLine(
-                    Vector2::new(ax + dx, ay - 3.6),
-                    Vector2::new(ax - dx, ay),
-                    &primary,
-                    1.35,
-                    Some(&self.round_stroke),
-                );
-                dc.DrawLine(
-                    Vector2::new(ax - dx, ay),
-                    Vector2::new(ax + dx, ay + 3.6),
-                    &primary,
-                    1.35,
-                    Some(&self.round_stroke),
-                );
-            }
-            self.draw_text(
-                dc,
                 &theme.name,
-                &self.pill_val_fmt,
-                D2D_RECT_F {
-                    left: sel_r.left + 22.0,
-                    top: sel_r.top,
-                    right: sel_r.right - 22.0,
-                    bottom: sel_r.bottom,
-                },
+                156.0,
+                MenuHit::ThemePrev,
+                MenuHit::ThemeNext,
+                hovered,
+                theme,
                 &primary,
-                false,
-                0.0,
+                &sub,
             )?;
+            dc.DrawLine(Vector2::new(card.left + 14.0, rect_theme_row().bottom), Vector2::new(card.right - 14.0, rect_theme_row().bottom), &div, px, None);
 
-            dc.DrawLine(
-                Vector2::new(card.left + 14.0, tr.bottom),
-                Vector2::new(card.right - 14.0, tr.bottom),
-                &div,
-                1.0 / self.metrics.scale,
-                None,
-            );
+            // Row 1: Stay Duration Stepper (< 3.2s >)
+            let dur_label = format_duration_secs(config.display_duration_ms);
+            self.draw_stepper_row(
+                dc,
+                rect_dur_row(),
+                rect_dur_prev(),
+                rect_dur_next(),
+                "Stay Duration",
+                "How long the fly-in stays visible",
+                &dur_label,
+                110.0,
+                MenuHit::DurationPrev,
+                MenuHit::DurationNext,
+                hovered,
+                theme,
+                &primary,
+                &sub,
+            )?;
+            dc.DrawLine(Vector2::new(card.left + 14.0, rect_dur_row().bottom), Vector2::new(card.right - 14.0, rect_dur_row().bottom), &div, px, None);
 
-            // Rows 1..5: Toggle Switches
+            // Rows 2..8: Toggle Switches
+            let update_sub = update_status.label();
             let rows = [
-                (
-                    MenuHit::ToggleSpotifyOnly,
-                    "Spotify Only",
-                    "Off allows all Windows media sessions",
-                    config.spotify_only,
-                ),
-                (
-                    MenuHit::ToggleClickThrough,
-                    "Click-Through Overlay",
-                    "Off reveals Prev / Play / Next buttons on pill",
-                    config.click_through,
-                ),
-                (
-                    MenuHit::ToggleTimeRemaining,
-                    "Show Time Remaining",
-                    "Display live countdown beside progress bar",
-                    config.show_time_remaining,
-                ),
-                (
-                    MenuHit::TogglePaused,
-                    "Pause Fly-Ins",
-                    "Temporarily silence desktop notifications",
-                    config.paused,
-                ),
-                (
-                    MenuHit::ToggleAutostart,
-                    "Start with Windows",
-                    "Launch quietly in your system tray at login",
-                    autostart_on,
-                ),
+                (MenuHit::ToggleSpotifyOnly, "Spotify Only", "Off allows all Windows media sessions", config.spotify_only),
+                (MenuHit::ToggleVolumeOsd, "Replace Volume OSD", "Hijack Windows volume pop-in into fly-in", config.replace_volume_osd),
+                (MenuHit::ToggleClickThrough, "Click-Through Overlay", "Off reveals Prev / Play / Next buttons on pill", config.click_through),
+                (MenuHit::ToggleAnimations, "Animations", "Smooth glide & living waveform (off = instant)", config.animations),
+                (MenuHit::ToggleTimeRemaining, "Show Time Remaining", "Display live countdown beside progress bar", config.show_time_remaining),
+                (MenuHit::ToggleAutostart, "Start with Windows", "Launch quietly in your system tray at login", autostart_on),
+                (MenuHit::ToggleAutoUpdate, "Auto-Update", update_sub.as_str(), config.auto_update),
             ];
 
             for (idx, (kind, title, desc, checked)) in rows.into_iter().enumerate() {
@@ -1432,12 +1112,7 @@ impl MenuWindowRenderer {
                     let hbg = dc.CreateSolidColorBrush(&surface_tint(theme, 0.07), None)?;
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: r.left + 4.0,
-                                top: r.top + 2.0,
-                                right: r.right - 4.0,
-                                bottom: r.bottom - 2.0,
-                            },
+                            rect: D2D_RECT_F { left: r.left + 4.0, top: r.top + 2.0, right: r.right - 4.0, bottom: r.bottom - 2.0 },
                             radiusX: 10.0,
                             radiusY: 10.0,
                         },
@@ -1449,12 +1124,7 @@ impl MenuWindowRenderer {
                     dc,
                     title,
                     &self.row_title_fmt,
-                    D2D_RECT_F {
-                        left: r.left + 14.0,
-                        top: r.top + 7.0,
-                        right: r.right - 64.0,
-                        bottom: r.top + 24.0,
-                    },
+                    D2D_RECT_F { left: r.left + 14.0, top: r.top + 6.0, right: r.right - 64.0, bottom: r.top + 22.5 },
                     &primary,
                     false,
                     theme.text_shadow_alpha * 0.4,
@@ -1463,12 +1133,7 @@ impl MenuWindowRenderer {
                     dc,
                     desc,
                     &self.row_sub_fmt,
-                    D2D_RECT_F {
-                        left: r.left + 14.0,
-                        top: r.top + 24.0,
-                        right: r.right - 64.0,
-                        bottom: r.top + 40.0,
-                    },
+                    D2D_RECT_F { left: r.left + 14.0, top: r.top + 22.5, right: r.right - 64.0, bottom: r.top + 38.0 },
                     &sub,
                     false,
                     0.0,
@@ -1477,17 +1142,8 @@ impl MenuWindowRenderer {
                 let sw_w = 36.0f32;
                 let sw_h = 20.0f32;
                 let cy = (r.top + r.bottom) * 0.5;
-                let sw_r = D2D_RECT_F {
-                    left: r.right - 14.0 - sw_w,
-                    top: cy - sw_h * 0.5,
-                    right: r.right - 14.0,
-                    bottom: cy + sw_h * 0.5,
-                };
-                let sw_rr = D2D1_ROUNDED_RECT {
-                    rect: sw_r,
-                    radiusX: sw_h * 0.5,
-                    radiusY: sw_h * 0.5,
-                };
+                let sw_r = D2D_RECT_F { left: r.right - 14.0 - sw_w, top: cy - sw_h * 0.5, right: r.right - 14.0, bottom: cy + sw_h * 0.5 };
+                let sw_rr = D2D1_ROUNDED_RECT { rect: sw_r, radiusX: sw_h * 0.5, radiusY: sw_h * 0.5 };
 
                 if checked {
                     let is_win11 = theme.id == "windows-11";
@@ -1513,42 +1169,107 @@ impl MenuWindowRenderer {
                         },
                         None,
                     )?;
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2::new(sw_r.right - 10.0, cy),
-                            radiusX: 6.2,
-                            radiusY: 6.2,
-                        },
-                        &knob,
-                    );
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(sw_r.right - 10.0, cy), radiusX: 6.2, radiusY: 6.2 }, &knob);
                 } else {
                     let off_bg = dc.CreateSolidColorBrush(&surface_tint(theme, 0.08), None)?;
                     let off_rim = dc.CreateSolidColorBrush(&surface_stroke(theme, 0.28), None)?;
                     dc.FillRoundedRectangle(&sw_rr, &off_bg);
                     dc.DrawRoundedRectangle(&sw_rr, &off_rim, 1.0, None);
                     let knob = dc.CreateSolidColorBrush(&theme.secondary_color(0.88), None)?;
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2::new(sw_r.left + 10.0, cy),
-                            radiusX: 5.8,
-                            radiusY: 5.8,
-                        },
-                        &knob,
-                    );
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(sw_r.left + 10.0, cy), radiusX: 5.8, radiusY: 5.8 }, &knob);
                 }
 
-                if idx < 4 {
-                    dc.DrawLine(
-                        Vector2::new(card.left + 14.0, r.bottom),
-                        Vector2::new(card.right - 14.0, r.bottom),
-                        &div,
-                        1.0 / self.metrics.scale,
-                        None,
-                    );
+                if idx < 6 {
+                    dc.DrawLine(Vector2::new(card.left + 14.0, r.bottom), Vector2::new(card.right - 14.0, r.bottom), &div, px, None);
                 }
             }
         }
+        Ok(())
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_stepper_row(
+        &self,
+        dc: &ID2D1DeviceContext,
+        row: D2D_RECT_F,
+        prev_r: D2D_RECT_F,
+        next_r: D2D_RECT_F,
+        title: &str,
+        desc: &str,
+        value: &str,
+        pill_w: f32,
+        prev_hit: MenuHit,
+        next_hit: MenuHit,
+        hovered: Option<MenuHit>,
+        theme: &Theme,
+        primary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        sub: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) -> Result<()> {
+        unsafe {
+            if hovered == Some(prev_hit) || hovered == Some(next_hit) {
+                let hbg = dc.CreateSolidColorBrush(&surface_tint(theme, 0.07), None)?;
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: row.left + 4.0, top: row.top + 2.0, right: row.right - 4.0, bottom: row.bottom - 2.0 },
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    },
+                    &hbg,
+                );
+            }
+            let sel_left = row.right - 12.0 - pill_w;
+            self.draw_text(
+                dc,
+                title,
+                &self.row_title_fmt,
+                D2D_RECT_F { left: row.left + 14.0, top: row.top + 7.0, right: sel_left - 8.0, bottom: row.top + 23.5 },
+                primary,
+                false,
+                theme.text_shadow_alpha * 0.4,
+            )?;
+            self.draw_text(
+                dc,
+                desc,
+                &self.row_sub_fmt,
+                D2D_RECT_F { left: row.left + 14.0, top: row.top + 23.5, right: sel_left - 8.0, bottom: row.top + 39.5 },
+                sub,
+                false,
+                0.0,
+            )?;
+
+            let sel_r = D2D_RECT_F {
+                left: sel_left,
+                top: row.top + 9.0,
+                right: row.right - 12.0,
+                bottom: row.bottom - 9.0,
+            };
+            let sel_bg = dc.CreateSolidColorBrush(&surface_tint(theme, 0.11), None)?;
+            let sel_rim = dc.CreateSolidColorBrush(&surface_stroke(theme, 0.18), None)?;
+            let sel_rr = D2D1_ROUNDED_RECT { rect: sel_r, radiusX: 9.0, radiusY: 9.0 };
+            dc.FillRoundedRectangle(&sel_rr, &sel_bg);
+            dc.DrawRoundedRectangle(&sel_rr, &sel_rim, 1.0 / self.metrics.scale, None);
+
+            for (kind, arrow_r, is_left) in [(prev_hit, prev_r, true), (next_hit, next_r, false)] {
+                if hovered == Some(kind) {
+                    let abg = dc.CreateSolidColorBrush(&surface_tint(theme, 0.16), None)?;
+                    dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: arrow_r, radiusX: 7.0, radiusY: 7.0 }, &abg);
+                }
+                let ax = (arrow_r.left + arrow_r.right) * 0.5;
+                let ay = (arrow_r.top + arrow_r.bottom) * 0.5;
+                let dx = if is_left { 2.2f32 } else { -2.2f32 };
+                dc.DrawLine(Vector2::new(ax + dx, ay - 3.6), Vector2::new(ax - dx, ay), primary, 1.35, Some(&self.round_stroke));
+                dc.DrawLine(Vector2::new(ax - dx, ay), Vector2::new(ax + dx, ay + 3.6), primary, 1.35, Some(&self.round_stroke));
+            }
+            self.draw_text(
+                dc,
+                value,
+                &self.pill_val_fmt,
+                D2D_RECT_F { left: sel_r.left + 21.0, top: sel_r.top, right: sel_r.right - 21.0, bottom: sel_r.bottom },
+                primary,
+                false,
+                0.0,
+            )?;
+        }
         Ok(())
     }
 
@@ -1557,34 +1278,42 @@ impl MenuWindowRenderer {
         dc: &ID2D1DeviceContext,
         accent: AccentColor,
         theme: &Theme,
+        update_status: &UpdateStatus,
         hovered: Option<MenuHit>,
         pressed: Option<MenuHit>,
     ) -> Result<()> {
+        let update_available = matches!(update_status, UpdateStatus::Available(_));
+        let update_label = match update_status {
+            UpdateStatus::Available(r) => format!("Get {}", r.tag),
+            UpdateStatus::Checking => "...".into(),
+            UpdateStatus::Downloading(_) => "DL...".into(),
+            UpdateStatus::Installing(_) => "Setup...".into(),
+            _ => "Update".into(),
+        };
+
         let buttons = [
-            (MenuHit::ActionPreview, rect_btn_preview(), "Preview Fly-In", true),
-            (MenuHit::ActionThemesFolder, rect_btn_themes(), "Themes", false),
-            (MenuHit::ActionQuit, rect_btn_quit(), "Quit", false),
+            (MenuHit::ActionPreview, rect_btn_preview(), "Preview".to_string(), true, false),
+            (MenuHit::ActionThemesFolder, rect_btn_themes(), "Themes".to_string(), false, false),
+            (MenuHit::ActionUpdate, rect_btn_update(), update_label, false, update_available),
+            (MenuHit::ActionQuit, rect_btn_quit(), "Quit".to_string(), false, false),
         ];
         let btn_r = (theme.menu_corner_radius * 0.52).clamp(5.0, 10.0);
 
         unsafe {
-            for (kind, r, label, primary) in buttons {
+            for (kind, r, label, primary, highlight_update) in buttons {
                 let hov = hovered == Some(kind);
                 let prs = pressed == Some(kind);
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: r,
-                    radiusX: btn_r,
-                    radiusY: btn_r,
-                };
+                let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: btn_r, radiusY: btn_r };
 
-                let (bg_col, rim_col, fg_col) = if primary {
-                    let a = if prs {
-                        0.34
-                    } else if hov {
-                        0.28
-                    } else {
-                        0.22
-                    };
+                let (bg_col, rim_col, fg_col) = if highlight_update {
+                    let a = if prs { 0.40 } else if hov { 0.34 } else { 0.26 };
+                    (
+                        D2D1_COLOR_F { r: 0.22, g: 0.80, b: 0.56, a },
+                        D2D1_COLOR_F { r: 0.45, g: 0.94, b: 0.72, a: 0.55 },
+                        theme.primary_color(0.99),
+                    )
+                } else if primary {
+                    let a = if prs { 0.34 } else if hov { 0.28 } else { 0.22 };
                     (
                         D2D1_COLOR_F {
                             r: accent.r,
@@ -1601,18 +1330,8 @@ impl MenuWindowRenderer {
                         theme.primary_color(0.98),
                     )
                 } else {
-                    let a = if prs {
-                        0.16
-                    } else if hov {
-                        0.12
-                    } else {
-                        0.07
-                    };
-                    (
-                        surface_tint(theme, a),
-                        surface_stroke(theme, 0.15),
-                        theme.primary_color(0.92),
-                    )
+                    let a = if prs { 0.16 } else if hov { 0.12 } else { 0.07 };
+                    (surface_tint(theme, a), surface_stroke(theme, 0.15), theme.primary_color(0.92))
                 };
 
                 let bg = dc.CreateSolidColorBrush(&bg_col, None)?;
@@ -1620,7 +1339,7 @@ impl MenuWindowRenderer {
                 let fg = dc.CreateSolidColorBrush(&fg_col, None)?;
                 dc.FillRoundedRectangle(&rr, &bg);
                 dc.DrawRoundedRectangle(&rr, &rim, 1.0 / self.metrics.scale, None);
-                self.draw_text(dc, label, &self.btn_fmt, r, &fg, false, 0.0)?;
+                self.draw_text(dc, &label, &self.btn_fmt, r, &fg, false, 0.0)?;
             }
         }
         Ok(())
@@ -1654,19 +1373,13 @@ impl MenuWindowRenderer {
         };
         unsafe {
             let bmp = dc.CreateBitmap(
-                D2D_SIZE_U {
-                    width: art.width,
-                    height: art.height,
-                },
+                D2D_SIZE_U { width: art.width, height: art.height },
                 Some(art.bgra.as_ptr() as *const _),
                 art.width * 4,
                 &props,
             )?;
             let flow = dc.CreateBitmap(
-                D2D_SIZE_U {
-                    width: art.flow_dim,
-                    height: art.flow_dim,
-                },
+                D2D_SIZE_U { width: art.flow_dim, height: art.flow_dim },
                 Some(art.flow_bgra.as_ptr() as *const _),
                 art.flow_dim * 4,
                 &props,
@@ -1687,11 +1400,7 @@ impl MenuWindowRenderer {
         radius: f32,
         scale: f32,
     ) -> Result<()> {
-        let rr = D2D1_ROUNDED_RECT {
-            rect,
-            radiusX: radius,
-            radiusY: radius,
-        };
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
         unsafe {
             if let Some(art) = artwork {
                 self.ensure_artwork_bitmaps(dc, Some(art))?;
@@ -1731,26 +1440,13 @@ impl MenuWindowRenderer {
                     None,
                 )?;
                 dc.FillRoundedRectangle(&rr, &bg);
-                let fg = dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.90,
-                        g: 0.94,
-                        b: 0.99,
-                        a: 0.85,
-                    },
-                    None,
-                )?;
+                let fg = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.90, g: 0.94, b: 0.99, a: 0.85 }, None)?;
                 let cx = (rect.left + rect.right) * 0.5;
                 let cy = (rect.top + rect.bottom) * 0.5;
                 for (dx, hh) in [(-7.5f32, 5.0f32), (0.0, 7.6), (7.5, 10.2)] {
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: cx + dx - 1.9,
-                                top: cy - hh,
-                                right: cx + dx + 1.9,
-                                bottom: cy + hh,
-                            },
+                            rect: D2D_RECT_F { left: cx + dx - 1.9, top: cy - hh, right: cx + dx + 1.9, bottom: cy + hh },
                             radiusX: 1.9,
                             radiusY: 1.9,
                         },
@@ -1760,15 +1456,7 @@ impl MenuWindowRenderer {
             }
 
             let px = 1.0 / scale;
-            let rim = dc.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.18,
-                },
-                None,
-            )?;
+            let rim = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.18 }, None)?;
             dc.DrawRoundedRectangle(&rr, &rim, px, None);
         }
         Ok(())
@@ -1796,22 +1484,11 @@ impl MenuWindowRenderer {
             if tabular {
                 let _ = layout.SetTypography(
                     &self.tabular_typo,
-                    DWRITE_TEXT_RANGE {
-                        startPosition: 0,
-                        length: wide.len() as u32,
-                    },
+                    DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 },
                 );
             }
             if shadow_alpha > 0.02 {
-                let sh = dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: shadow_alpha,
-                    },
-                    None,
-                )?;
+                let sh = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: shadow_alpha }, None)?;
                 dc.DrawTextLayout(
                     Vector2::new(rect.left, rect.top + 1.0),
                     &layout,
@@ -1857,16 +1534,8 @@ impl MenuWindowRenderer {
             let dpi = self.metrics.dpi as f32;
             dc.SetDpi(dpi, dpi);
             let s = self.metrics.scale;
-            dc.SetTransform(&Matrix3x2::translation(
-                offset.x as f32 / s,
-                offset.y as f32 / s,
-            ));
-            dc.Clear(Some(&D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }));
+            dc.SetTransform(&Matrix3x2::translation(offset.x as f32 / s, offset.y as f32 / s));
+            dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
             let pad = MENU_SHADOW_PAD_DP;
             const STEPS: usize = 24;
@@ -1875,15 +1544,7 @@ impl MenuWindowRenderer {
                 let spread = 18.0 * (1.0 - t);
                 let dy = 7.0 * (1.0 - t) + 0.5;
                 let alpha = 0.008 + 0.022 * t * t;
-                let brush = dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
-                    },
-                    None,
-                )?;
+                let brush = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: alpha }, None)?;
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -1907,176 +1568,108 @@ impl MenuWindowRenderer {
     }
 }
 
+fn format_duration_secs(ms: u32) -> String {
+    let secs = ms as f32 / 1000.0;
+    if (secs - secs.round()).abs() < 0.05 {
+        format!("{:.0}s", secs)
+    } else {
+        format!("{:.1}s", secs)
+    }
+}
+
 fn inner_card_bg(theme: &Theme) -> D2D1_COLOR_F {
     if theme.is_light {
-        D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.32,
-        }
+        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.32 }
     } else if theme.id == "windows-11" {
-        D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.055,
-        }
+        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.055 }
     } else {
-        D2D1_COLOR_F {
-            r: 0.02,
-            g: 0.03,
-            b: 0.05,
-            a: 0.22,
-        }
+        D2D1_COLOR_F { r: 0.02, g: 0.03, b: 0.05, a: 0.22 }
     }
 }
 
 fn surface_tint(theme: &Theme, alpha: f32) -> D2D1_COLOR_F {
     if theme.is_light {
-        D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: alpha,
-        }
+        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: alpha }
     } else {
-        D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: alpha,
-        }
+        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha }
     }
 }
 
 fn surface_stroke(theme: &Theme, alpha: f32) -> D2D1_COLOR_F {
     if theme.is_light {
-        D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: alpha * 0.9,
-        }
+        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: alpha * 0.9 }
     } else {
-        D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: alpha,
-        }
+        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha }
     }
 }
 
 fn rect_close() -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: MENU_W_DP - 38.0,
-        top: 9.0,
-        right: MENU_W_DP - 12.0,
-        bottom: 35.0,
-    }
+    D2D_RECT_F { left: MENU_W_DP - 38.0, top: 9.0, right: MENU_W_DP - 12.0, bottom: 35.0 }
 }
 
 fn rect_minimize() -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: MENU_W_DP - 68.0,
-        top: 9.0,
-        right: MENU_W_DP - 42.0,
-        bottom: 35.0,
-    }
+    D2D_RECT_F { left: MENU_W_DP - 68.0, top: 9.0, right: MENU_W_DP - 42.0, bottom: 35.0 }
 }
 
 fn rect_media_next() -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: MENU_W_DP - 50.0,
-        top: 62.0,
-        right: MENU_W_DP - 26.0,
-        bottom: 86.0,
-    }
+    D2D_RECT_F { left: MENU_W_DP - 50.0, top: 62.0, right: MENU_W_DP - 26.0, bottom: 86.0 }
 }
 
 fn rect_media_play() -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: MENU_W_DP - 76.0,
-        top: 62.0,
-        right: MENU_W_DP - 52.0,
-        bottom: 86.0,
-    }
+    D2D_RECT_F { left: MENU_W_DP - 76.0, top: 62.0, right: MENU_W_DP - 52.0, bottom: 86.0 }
 }
 
 fn rect_media_prev() -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: MENU_W_DP - 102.0,
-        top: 62.0,
-        right: MENU_W_DP - 78.0,
-        bottom: 86.0,
-    }
+    D2D_RECT_F { left: MENU_W_DP - 102.0, top: 62.0, right: MENU_W_DP - 78.0, bottom: 86.0 }
 }
 
 fn rect_theme_row() -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: 14.0,
-        top: 144.0,
-        right: MENU_W_DP - 14.0,
-        bottom: 196.0,
-    }
+    D2D_RECT_F { left: 14.0, top: 142.0, right: MENU_W_DP - 14.0, bottom: 190.0 }
 }
 
 fn rect_theme_prev() -> D2D_RECT_F {
     let tr = rect_theme_row();
-    D2D_RECT_F {
-        left: tr.right - 156.0,
-        top: tr.top + 11.0,
-        right: tr.right - 134.0,
-        bottom: tr.bottom - 11.0,
-    }
+    D2D_RECT_F { left: tr.right - 168.0, top: tr.top + 9.0, right: tr.right - 146.0, bottom: tr.bottom - 9.0 }
 }
 
 fn rect_theme_next() -> D2D_RECT_F {
     let tr = rect_theme_row();
-    D2D_RECT_F {
-        left: tr.right - 34.0,
-        top: tr.top + 11.0,
-        right: tr.right - 12.0,
-        bottom: tr.bottom - 11.0,
-    }
+    D2D_RECT_F { left: tr.right - 34.0, top: tr.top + 9.0, right: tr.right - 12.0, bottom: tr.bottom - 9.0 }
+}
+
+fn rect_dur_row() -> D2D_RECT_F {
+    D2D_RECT_F { left: 14.0, top: 190.0, right: MENU_W_DP - 14.0, bottom: 238.0 }
+}
+
+fn rect_dur_prev() -> D2D_RECT_F {
+    let dr = rect_dur_row();
+    D2D_RECT_F { left: dr.right - 122.0, top: dr.top + 9.0, right: dr.right - 100.0, bottom: dr.bottom - 9.0 }
+}
+
+fn rect_dur_next() -> D2D_RECT_F {
+    let dr = rect_dur_row();
+    D2D_RECT_F { left: dr.right - 34.0, top: dr.top + 9.0, right: dr.right - 12.0, bottom: dr.bottom - 9.0 }
 }
 
 fn rect_toggle_row(idx: usize) -> D2D_RECT_F {
-    let top = 196.0 + (idx as f32) * 48.0;
-    D2D_RECT_F {
-        left: 14.0,
-        top,
-        right: MENU_W_DP - 14.0,
-        bottom: top + 48.0,
-    }
+    let top = 238.0 + (idx as f32) * 46.0;
+    D2D_RECT_F { left: 14.0, top, right: MENU_W_DP - 14.0, bottom: top + 46.0 }
 }
 
 fn rect_btn_preview() -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: 14.0,
-        top: 448.0,
-        right: 192.0,
-        bottom: 484.0,
-    }
+    D2D_RECT_F { left: 14.0, top: 572.0, right: 120.0, bottom: 608.0 }
 }
 
 fn rect_btn_themes() -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: 200.0,
-        top: 448.0,
-        right: 284.0,
-        bottom: 484.0,
-    }
+    D2D_RECT_F { left: 128.0, top: 572.0, right: 206.0, bottom: 608.0 }
+}
+
+fn rect_btn_update() -> D2D_RECT_F {
+    D2D_RECT_F { left: 214.0, top: 572.0, right: 298.0, bottom: 608.0 }
 }
 
 fn rect_btn_quit() -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: 292.0,
-        top: 448.0,
-        right: MENU_W_DP - 14.0,
-        bottom: 484.0,
-    }
+    D2D_RECT_F { left: 306.0, top: 572.0, right: MENU_W_DP - 14.0, bottom: 608.0 }
 }
 
 fn hit(r: D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -2090,9 +1683,7 @@ fn create_blur_brush(compositor: &Compositor, blur_px: f32) -> Option<Compositio
     let blur = GaussianBlurEffect::new("Blur", blur_px.clamp(0.0, 64.0), source);
     let factory = compositor.CreateEffectFactory(&blur).ok()?;
     let brush = factory.CreateBrush().ok()?;
-    brush
-        .SetSourceParameter(h!("backdrop"), &host_backdrop)
-        .ok()?;
+    brush.SetSourceParameter(h!("backdrop"), &host_backdrop).ok()?;
     Some(brush)
 }
 

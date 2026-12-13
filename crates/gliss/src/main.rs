@@ -12,6 +12,8 @@ mod monitor;
 mod renderer;
 mod theme;
 mod tray;
+mod updater;
+mod volume;
 
 use std::env;
 
@@ -29,6 +31,8 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let want_quit = args.iter().any(|a| a == "--quit" || a == "-q");
     let want_preview = args.iter().any(|a| a == "--preview" || a == "-p");
+    let want_preview_vol = args.iter().any(|a| a == "--preview-volume");
+    let want_preview_vol_idle = args.iter().any(|a| a == "--preview-volume-idle");
     let want_menu = args.iter().any(|a| a == "--menu" || a == "-m");
     let theme_override = args
         .windows(2)
@@ -70,7 +74,13 @@ fn main() {
     }
 
     let ro_ok = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_ok();
-    let _ = app::run(want_preview, want_menu, theme_override);
+    let _ = app::run(
+        want_preview,
+        want_preview_vol,
+        want_preview_vol_idle,
+        want_menu,
+        theme_override,
+    );
     if ro_ok {
         unsafe { RoUninitialize() };
     }

@@ -32,10 +32,8 @@ use windows_core::{Interface, Result, h};
 use windows_numerics::{Vector2, Vector3};
 
 use crate::blur_effect::GaussianBlurEffect;
+use crate::theme::{FlyinLayout, Theme};
 
-pub const PILL_WIDTH_COMPACT_DP: f32 = 358.0;
-pub const PILL_WIDTH_INTERACTIVE_DP: f32 = 400.0;
-pub const PILL_HEIGHT_DP: f32 = 68.0;
 pub const HOST_PAD_X_DP: f32 = 28.0;
 pub const HOST_PAD_BOTTOM_DP: f32 = 34.0;
 
@@ -54,17 +52,15 @@ pub struct LayoutMetrics {
     pub pill_left_px: f32,
     pub top_margin_px: f32,
     pub shadow_pad_px: f32,
+    pub dock_top: bool,
 }
 
 impl LayoutMetrics {
-    pub fn compute(dpi: u32, top_margin_dp: f32, interactive: bool) -> Self {
+    pub fn compute(dpi: u32, config_top_margin_dp: f32, interactive: bool, theme: &Theme) -> Self {
         let scale = (dpi as f32 / 96.0).max(1.0);
-        let pill_w_dp = if interactive {
-            PILL_WIDTH_INTERACTIVE_DP
-        } else {
-            PILL_WIDTH_COMPACT_DP
-        };
-        let pill_h_dp = PILL_HEIGHT_DP;
+        let pill_w_dp = theme.effective_pill_width(interactive);
+        let pill_h_dp = theme.pill_height;
+        let top_margin_dp = theme.effective_top_margin(config_top_margin_dp);
         let host_w_dp = pill_w_dp + HOST_PAD_X_DP * 2.0;
         let host_h_dp = top_margin_dp + pill_h_dp + HOST_PAD_BOTTOM_DP;
 
@@ -90,6 +86,46 @@ impl LayoutMetrics {
             pill_left_px,
             top_margin_px,
             shadow_pad_px,
+            dock_top: theme.dock_top,
+        }
+    }
+
+    /// Sleek compact standalone Volume OSD dimensions inheriting the active theme's form factor.
+    pub fn compute_volume_pill(dpi: u32, config_top_margin_dp: f32, theme: &Theme) -> Self {
+        let scale = (dpi as f32 / 96.0).max(1.0);
+        let (pill_w_dp, pill_h_dp) = match theme.layout {
+            FlyinLayout::Notch => (240.0, 44.0),
+            FlyinLayout::CompactBar => (228.0, 40.0),
+            FlyinLayout::AlbumCard => (270.0, 56.0),
+            FlyinLayout::Standard => (254.0, 48.0),
+        };
+        let top_margin_dp = theme.effective_top_margin(config_top_margin_dp);
+        let host_w_dp = pill_w_dp + HOST_PAD_X_DP * 2.0;
+        let host_h_dp = top_margin_dp + pill_h_dp + HOST_PAD_BOTTOM_DP;
+
+        let pill_w_px = (pill_w_dp * scale).round();
+        let pill_h_px = (pill_h_dp * scale).round();
+        let host_w_px = (host_w_dp * scale).round();
+        let host_h_px = (host_h_dp * scale).round();
+        let pill_left_px = ((host_w_px - pill_w_px) * 0.5).round();
+        let top_margin_px = (top_margin_dp * scale).round();
+        let shadow_pad_px = (24.0 * scale).round();
+
+        Self {
+            dpi,
+            scale,
+            pill_w_dp,
+            pill_h_dp,
+            host_w_dp,
+            host_h_dp,
+            pill_w_px,
+            pill_h_px,
+            host_w_px,
+            host_h_px,
+            pill_left_px,
+            top_margin_px,
+            shadow_pad_px,
+            dock_top: theme.dock_top,
         }
     }
 }
@@ -186,8 +222,14 @@ impl GlassCompositor {
         glass_container.SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
 
         let clip_geometry = compositor.CreateRoundedRectangleGeometry()?;
-        clip_geometry.SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
         let r_px = corner_radius_dp * metrics.scale;
+        if metrics.dock_top {
+            clip_geometry.SetOffset(Vector2::new(0.0, -r_px))?;
+            clip_geometry.SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px + r_px))?;
+        } else {
+            clip_geometry.SetOffset(Vector2::new(0.0, 0.0))?;
+            clip_geometry.SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
+        }
         clip_geometry.SetCornerRadius(Vector2::new(r_px, r_px))?;
         let clip = compositor.CreateGeometricClipWithGeometry(&clip_geometry)?;
         glass_container.SetClip(&clip)?;
@@ -264,18 +306,20 @@ impl GlassCompositor {
         blur_radius: f32,
         corner_radius_dp: f32,
     ) -> Result<()> {
+        let clamped_corner = corner_radius_dp.min(metrics.pill_h_dp * 0.5);
         let size_changed = (self.metrics.pill_w_px - metrics.pill_w_px).abs() > 0.5
             || (self.metrics.pill_h_px - metrics.pill_h_px).abs() > 0.5
             || (self.metrics.scale - metrics.scale).abs() > 0.01
             || (self.metrics.host_w_px - metrics.host_w_px).abs() > 0.5
             || (self.metrics.host_h_px - metrics.host_h_px).abs() > 0.5;
-        let corner_changed = (self.corner_radius_dp - corner_radius_dp).abs() > 0.25;
+        let corner_changed = (self.corner_radius_dp - clamped_corner).abs() > 0.25
+            || self.metrics.dock_top != metrics.dock_top;
         let blur_changed = (self.blur_radius - blur_radius).abs() > 0.25
             || (self.metrics.scale - metrics.scale).abs() > 0.01;
 
         self.metrics = metrics;
         self.blur_radius = blur_radius;
-        self.corner_radius_dp = corner_radius_dp;
+        self.corner_radius_dp = clamped_corner;
 
         if size_changed || corner_changed {
             self.host_root
@@ -303,9 +347,16 @@ impl GlassCompositor {
 
             self.glass_container
                 .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
-            self.clip_geometry
-                .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
-            let r_px = corner_radius_dp * metrics.scale;
+            let r_px = clamped_corner * metrics.scale;
+            if metrics.dock_top {
+                self.clip_geometry.SetOffset(Vector2::new(0.0, -r_px))?;
+                self.clip_geometry
+                    .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px + r_px))?;
+            } else {
+                self.clip_geometry.SetOffset(Vector2::new(0.0, 0.0))?;
+                self.clip_geometry
+                    .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
+            }
             self.clip_geometry.SetCornerRadius(Vector2::new(r_px, r_px))?;
 
             if size_changed {
@@ -498,10 +549,15 @@ impl GlassCompositor {
                     },
                     None,
                 )?;
+                let top_edge = if self.metrics.dock_top {
+                    pad - self.corner_radius_dp
+                } else {
+                    pad - spread + dy
+                };
                 let rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: pad - spread,
-                        top: pad - spread + dy,
+                        top: top_edge,
                         right: pad + w + spread,
                         bottom: pad + h + spread + dy,
                     },
