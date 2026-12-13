@@ -1,6 +1,17 @@
-use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows_core::PCWSTR;
+
+const MAX_INI_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -35,10 +46,9 @@ impl Default for Config {
 
 impl Config {
     pub fn config_dir() -> PathBuf {
-        let base = env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        base.join("Gliss")
+        known_roaming_appdata()
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\AppData\Roaming"))
+            .join("Gliss")
     }
 
     pub fn config_path() -> PathBuf {
@@ -47,11 +57,13 @@ impl Config {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        match fs::read_to_string(&path) {
-            Ok(text) => Self::parse(&text),
-            Err(_) => {
+        match read_bounded_utf8(&path) {
+            Some(text) => Self::parse(&text),
+            None => {
                 let cfg = Self::default();
-                let _ = cfg.save();
+                if !path.exists() {
+                    let _ = cfg.save();
+                }
                 cfg
             }
         }
@@ -59,8 +71,20 @@ impl Config {
 
     pub fn save(&self) -> std::io::Result<()> {
         let dir = Self::config_dir();
+        if dir.exists() && is_reparse_point(&dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Refusing to write config into a reparse point",
+            ));
+        }
         fs::create_dir_all(&dir)?;
         let path = dir.join("config.ini");
+        if path.exists() && is_reparse_point(&path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Refusing to overwrite symlink config.ini",
+            ));
+        }
         let tmp = dir.join("config.ini.tmp");
         fs::write(&tmp, self.serialize())?;
         fs::rename(&tmp, &path).or_else(|_| {
@@ -71,8 +95,13 @@ impl Config {
 
     pub fn parse(input: &str) -> Self {
         let mut cfg = Self::default();
-        for raw_line in input.lines() {
-            let line = raw_line.trim();
+        for (idx, raw_line) in input.lines().enumerate() {
+            let stripped = if idx == 0 {
+                raw_line.trim_start_matches('\u{FEFF}')
+            } else {
+                raw_line
+            };
+            let line = stripped.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
@@ -80,10 +109,13 @@ impl Config {
                 continue;
             };
             let key = k.trim();
-            let val = v.trim();
+            let val = strip_inline_comment(v.trim());
             match key {
-                "theme" if !val.is_empty() => {
-                    cfg.theme = val.to_string();
+                "theme" => {
+                    let clean = sanitize_theme_id(val);
+                    if !clean.is_empty() {
+                        cfg.theme = clean;
+                    }
                 }
                 "spotify_only" => {
                     if let Some(b) = parse_bool(val) {
@@ -139,6 +171,12 @@ impl Config {
     }
 
     pub fn serialize(&self) -> String {
+        let safe_theme = sanitize_theme_id(&self.theme);
+        let theme_out = if safe_theme.is_empty() {
+            "liquid-glass"
+        } else {
+            &safe_theme
+        };
         format!(
             "# Gliss configuration — edit and save, or switch live in the Gliss Main Menu\r\n\
              # Built-in themes: liquid-glass | dynamic-notch | micro-pill | vinyl-deck | glassed-og | windows-11 | frost-light\r\n\
@@ -153,7 +191,7 @@ impl Config {
              replace_volume_osd = {}\r\n\
              paused = {}\r\n\
              auto_update = {}\r\n",
-            self.theme,
+            theme_out,
             self.spotify_only,
             self.click_through,
             self.display_duration_ms,
@@ -164,6 +202,63 @@ impl Config {
             self.paused,
             self.auto_update,
         )
+    }
+}
+
+/// Strips control characters and newlines from a theme ID to prevent INI key injection.
+pub fn sanitize_theme_id(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '=' && *c != '#' && *c != ';')
+        .take(64)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Strips trailing inline `; comment` or ` # comment` while preserving leading `#RRGGBB` hex values.
+pub fn strip_inline_comment(val: &str) -> &str {
+    let mut end = val.len();
+    if let Some(idx) = val.find(';') {
+        end = end.min(idx);
+    }
+    let slice = &val[..end];
+    if let Some(idx) = slice.find(" #").or_else(|| slice.find("\t#")) {
+        end = end.min(idx);
+    }
+    val[..end].trim()
+}
+
+pub fn read_bounded_utf8(path: &Path) -> Option<String> {
+    if is_reparse_point(path) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(MAX_INI_BYTES).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub fn is_reparse_point(path: &Path) -> bool {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+fn known_roaming_appdata() -> Option<PathBuf> {
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, None).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const c_void));
+        s.filter(|p| !p.is_empty()).map(PathBuf::from)
     }
 }
 
@@ -199,21 +294,17 @@ mod tests {
     }
 
     #[test]
-    fn resilient_to_malformed_and_clamped_values() {
-        let text = "
-            # comment
-            ; semicolon comment
-            not_a_pair
-            theme = glassed-og
-            spotify_only = off
-            click_through = invalid
-            display_duration_ms = 50
-            unknown_key = hello
-        ";
+    fn resilient_to_bom_inline_comments_and_injection() {
+        let text = "\u{FEFF}theme = glassed-og # nice dark theme\r\n\
+            spotify_only = off ; allow browser\r\n\
+            click_through = invalid\r\n\
+            display_duration_ms = 50\r\n\
+            unknown_key = hello\r\n";
         let parsed = Config::parse(text);
         assert_eq!(parsed.theme, "glassed-og");
         assert!(!parsed.spotify_only);
         assert!(parsed.click_through);
         assert_eq!(parsed.display_duration_ms, 1000);
+        assert_eq!(sanitize_theme_id("foo\r\npaused = true"), "foopaused  true");
     }
 }

@@ -1,10 +1,16 @@
 use std::cell::RefCell;
-use std::time::Instant;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CLASSES_ROOT, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
@@ -16,32 +22,40 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, Result, w};
 
 use crate::autostart;
 use crate::compositor::{GlassCompositor, LayoutMetrics};
-use crate::config::Config;
+use crate::config::{Config, sanitize_theme_id};
 use crate::fullscreen::is_monitor_fullscreen;
 use crate::media::{MediaController, TrackSnapshot, TriggerKind, WM_APP_MEDIA_EVENT};
 use crate::menu_window::{MenuHit, MenuMetrics, MenuWindowRenderer};
+use crate::metadata::{
+    MetadataEnricher, TrackMetaKey, WM_APP_META_EVENT, percent_encode_uri_component,
+};
 use crate::monitor::{TargetMonitor, monitor_at_cursor};
-use crate::renderer::{ButtonRects, ControlButton, PillRenderer};
-use crate::theme::{Theme, ensure_themes_dir, find_theme, load_all_themes};
+use crate::renderer::{OverlayHit, OverlayHitRects, PillRenderer, TimelineAnim, TimelineRender};
+use crate::theme::{
+    Theme, ensure_themes_dir, find_theme, invalidate_windows_accent_cache, load_all_themes,
+};
 use crate::tray::{
     CMD_ANIMATIONS, CMD_AUTO_UPDATE, CMD_AUTOSTART, CMD_CHECK_UPDATE, CMD_CLICK_THROUGH,
     CMD_DURATION_BASE, CMD_OPEN_CONFIG, CMD_OPEN_MENU, CMD_OPEN_THEMES, CMD_PAUSED, CMD_PREVIEW,
-    CMD_QUIT, CMD_RELOAD_CONFIG, CMD_SPOTIFY_ONLY, CMD_THEME_BASE, CMD_VOLUME_OSD,
-    DURATION_PRESETS_MS, TrayIcon, TrayMenuState, WM_APP_TRAY, enable_native_dark_menus,
+    CMD_QUIT, CMD_RELOAD_CONFIG, CMD_SPOTIFY_ONLY, CMD_THEME_BASE, CMD_TIME_REMAINING,
+    CMD_VOLUME_OSD, DURATION_PRESETS_MS, OwnedTrayMenuState, TrayIcon, WM_APP_TRAY,
+    enable_native_dark_menus,
 };
 use crate::updater::{AutoUpdater, UpdateStatus, WM_APP_UPDATE_EVENT};
 use crate::volume::{VolumeController, VolumeSnapshot, WM_APP_VOLUME_EVENT, WM_APP_VOLUME_KEY};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED: u32 = 0x02E0;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const HTCAPTION_WPARAM: usize = 2;
 
 pub const TRAY_HOST_CLASS: PCWSTR = w!("GlissTrayHostWindow");
@@ -62,7 +76,6 @@ const TIMER_VOLUME_REVERT: usize = 7;
 
 const UPDATE_INIT_DELAY_MS: u32 = 8_000;
 const UPDATE_PERIODIC_MS: u32 = 6 * 60 * 60 * 1000; // 6 hours
-const VOLUME_REVERT_MS: u32 = 1_800;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverlayPhase {
@@ -85,9 +98,12 @@ struct AppState {
     taskbar_created_msg: u32,
 
     config: Config,
+    autostart_enabled: bool,
     themes: Vec<Theme>,
     tray: TrayIcon,
     media: MediaController,
+    metadata: MetadataEnricher,
+    enriched_artists: Option<(TrackMetaKey, String)>,
     volume: VolumeController,
     updater: AutoUpdater,
     auto_update_installed_tag: Option<String>,
@@ -102,13 +118,20 @@ struct AppState {
     pending_volume_media_preview: bool,
     active_monitor: TargetMonitor,
     phase: OverlayPhase,
-    shown_at: Instant,
+    marquee_started_at: Instant,
+    last_marquee_key: (String, String),
     last_fs_check: Instant,
+    timeline_anim: TimelineAnim,
+    frame_interval_ms: u32,
+    menu_tick_fast: bool,
+    wheel_volume_until: Option<Instant>,
+    overlay_wheel_accum: i32,
+    menu_wheel_accum: i32,
 
     mouse_inside: bool,
     tracking_mouse_leave: bool,
-    hovered_btn: Option<ControlButton>,
-    pressed_btn: Option<ControlButton>,
+    hovered_hit: Option<OverlayHit>,
+    pressed_hit: Option<OverlayHit>,
 
     menu_visible: bool,
     menu_tracking_leave: bool,
@@ -118,6 +141,11 @@ struct AppState {
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
+    ((lparam.0 as i16) as i32, ((lparam.0 >> 16) as i16) as i32)
 }
 
 pub fn run(
@@ -131,9 +159,13 @@ pub fn run(
     let mut config = Config::load();
     let themes = load_all_themes();
     if let Some(tid) = theme_override {
-        config.theme = tid;
-        let _ = config.save();
+        let clean = sanitize_theme_id(&tid);
+        if !clean.is_empty() {
+            config.theme = clean;
+            let _ = config.save();
+        }
     }
+    let autostart_enabled = autostart::is_enabled();
     let active_theme = find_theme(&themes, &config.theme).clone();
     let initial_mon = monitor_at_cursor();
     let initial_metrics = LayoutMetrics::compute(
@@ -193,7 +225,8 @@ pub fn run(
         )?
     };
 
-    let host_rect = initial_mon.host_window_rect(initial_metrics.host_w_dp, initial_metrics.host_h_dp);
+    let host_rect =
+        initial_mon.host_window_rect(initial_metrics.host_w_dp, initial_metrics.host_h_dp);
     let mut overlay_ex =
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     if config.click_through {
@@ -265,9 +298,10 @@ pub fn run(
         initial_mon.dpi,
         &active_theme,
     )?;
-    let tray = TrayIcon::new(tray_hwnd);
+    let tray = TrayIcon::new(tray_hwnd, config.paused);
     let media = MediaController::start(tray_hwnd, config.spotify_only);
-    let volume = VolumeController::start(tray_hwnd, config.replace_volume_osd);
+    let metadata = MetadataEnricher::start(tray_hwnd);
+    let volume = VolumeController::start(tray_hwnd, config.replace_volume_osd && !config.paused);
     let updater = AutoUpdater::new(tray_hwnd);
 
     let state = AppState {
@@ -276,9 +310,12 @@ pub fn run(
         menu_hwnd,
         taskbar_created_msg,
         config,
+        autostart_enabled,
         themes,
         tray,
         media,
+        metadata,
+        enriched_artists: None,
         volume,
         updater,
         auto_update_installed_tag: None,
@@ -292,12 +329,19 @@ pub fn run(
         pending_volume_media_preview: initial_preview_vol && !initial_preview_vol_idle,
         active_monitor: initial_mon,
         phase: OverlayPhase::Hidden,
-        shown_at: Instant::now(),
+        marquee_started_at: Instant::now(),
+        last_marquee_key: (String::new(), String::new()),
         last_fs_check: Instant::now(),
+        timeline_anim: TimelineAnim::new(),
+        frame_interval_ms: 0,
+        menu_tick_fast: false,
+        wheel_volume_until: None,
+        overlay_wheel_accum: 0,
+        menu_wheel_accum: 0,
         mouse_inside: false,
         tracking_mouse_leave: false,
-        hovered_btn: None,
-        pressed_btn: None,
+        hovered_hit: None,
+        pressed_hit: None,
         menu_visible: false,
         menu_tracking_leave: false,
         menu_hovered: None,
@@ -329,7 +373,6 @@ pub fn run(
         APP.with(|cell| {
             if let Some(app) = cell.borrow_mut().as_mut() {
                 if initial_preview_vol && !initial_preview_vol_idle {
-                    // Seed current Spotify track before morphing volume inside it.
                     app.media.request_preview();
                 }
                 app.volume.request_preview();
@@ -346,21 +389,35 @@ pub fn run(
 
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // Strictly check `> 0` so a `-1` Win32 error never spins forever.
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
 
-    APP.with(|cell| {
-        if let Some(app) = cell.borrow_mut().take() {
+    // Proper Win32 teardown order: join background threads -> drop AppState (so TrayIcon::drop
+    // deletes tray icon on live tray_hwnd & DesktopWindowTargets close cleanly) -> DestroyWindow.
+    let hwnds = APP.with(|cell| {
+        if let Some(mut app) = cell.borrow_mut().take() {
+            let ids = (app.menu_hwnd, app.overlay_hwnd, app.tray_hwnd);
+            app.updater.shutdown();
+            app.metadata.shutdown();
             app.volume.shutdown();
             app.media.shutdown();
-            let _ = unsafe { DestroyWindow(app.menu_hwnd) };
-            let _ = unsafe { DestroyWindow(app.overlay_hwnd) };
-            let _ = unsafe { DestroyWindow(app.tray_hwnd) };
+            drop(app);
+            Some(ids)
+        } else {
+            None
         }
     });
+    if let Some((menu_h, overlay_h, tray_h)) = hwnds {
+        unsafe {
+            let _ = DestroyWindow(menu_h);
+            let _ = DestroyWindow(overlay_h);
+            let _ = DestroyWindow(tray_h);
+        }
+    }
 
     Ok(())
 }
@@ -370,20 +427,44 @@ impl AppState {
         find_theme(&self.themes, &self.config.theme).clone()
     }
 
+    fn current_tooltip(&self) -> String {
+        let base = self
+            .current_track
+            .as_ref()
+            .map(format_tooltip)
+            .unwrap_or_else(|| "Gliss — Now Playing".to_string());
+        if self.config.paused {
+            format!("{base} (Paused)")
+        } else {
+            base
+        }
+    }
+
+    fn sync_volume_hook(&mut self) {
+        self.volume
+            .set_enabled(self.config.replace_volume_osd && !self.config.paused);
+    }
+
+    fn toggle_paused(&mut self) {
+        self.config.paused = !self.config.paused;
+        let _ = self.config.save();
+        self.sync_volume_hook();
+        let tip = self.current_tooltip();
+        self.tray.set_paused_visual(self.config.paused, &tip);
+        if self.config.paused {
+            self.force_hide_immediately();
+        }
+    }
+
     fn select_theme_by_id(&mut self, theme_id: &str) {
-        self.config.theme = theme_id.to_string();
+        let clean = sanitize_theme_id(theme_id);
+        if clean.is_empty() {
+            return;
+        }
+        self.config.theme = clean;
         let _ = self.config.save();
         let theme = self.active_theme();
 
-        let metrics = LayoutMetrics::compute(
-            self.active_monitor.dpi,
-            self.config.top_margin_dp,
-            !self.config.click_through,
-            &theme,
-        );
-        let _ = self
-            .compositor
-            .update_layout(metrics, theme.blur_radius, theme.corner_radius);
         let _ = self
             .menu_renderer
             .update_for_theme_and_dpi(self.menu_renderer.metrics.dpi, &theme);
@@ -391,7 +472,24 @@ impl AppState {
         if self.menu_visible {
             self.redraw_menu();
         }
+        // Trigger fly-in preview which updates overlay_hwnd & compositor together cleanly.
         self.media.request_preview();
+    }
+
+    fn cycle_theme(&mut self, delta: isize) {
+        self.themes = load_all_themes();
+        if self.themes.is_empty() {
+            return;
+        }
+        let cur = self
+            .themes
+            .iter()
+            .position(|t| t.id.eq_ignore_ascii_case(&self.config.theme))
+            .unwrap_or(0) as isize;
+        let len = self.themes.len() as isize;
+        let next = ((cur + delta) % len + len) % len;
+        let id = self.themes[next as usize].id.clone();
+        self.select_theme_by_id(&id);
     }
 
     fn step_duration(&mut self, delta: isize) {
@@ -411,30 +509,38 @@ impl AppState {
                 .unwrap_or(*DURATION_PRESETS_MS.last().unwrap_or(&3200))
         };
         self.set_duration_ms(next);
+        self.media.request_preview();
     }
 
     fn set_duration_ms(&mut self, ms: u32) {
-        self.config.display_duration_ms = ms.clamp(1200, 15000);
+        self.config.display_duration_ms = ms.clamp(1000, 15000);
         let _ = self.config.save();
         if self.menu_visible {
             self.redraw_menu();
         }
         if self.phase == OverlayPhase::Visible && !self.mouse_inside {
+            let dur = if self.overlay_content == OverlayContent::VolumeOnly {
+                self.config.display_duration_ms.min(2000)
+            } else {
+                self.config.display_duration_ms
+            };
             unsafe {
-                let _ = SetTimer(
-                    Some(self.tray_hwnd),
-                    TIMER_AUTO_HIDE,
-                    self.config.display_duration_ms,
-                    None,
-                );
+                let _ = SetTimer(Some(self.tray_hwnd), TIMER_AUTO_HIDE, dur, None);
             }
         }
     }
 
     fn handle_update_event(&mut self) {
+        if matches!(self.updater.status(), UpdateStatus::Error(_)) {
+            self.auto_update_installed_tag = None;
+        }
         if self.menu_visible {
             self.redraw_menu();
         }
+        self.maybe_run_deferred_auto_update();
+    }
+
+    fn maybe_run_deferred_auto_update(&mut self) {
         if self.config.auto_update
             && let Some(info) = self.updater.available_release()
             && self.auto_update_installed_tag.as_deref() != Some(info.tag.as_str())
@@ -450,6 +556,7 @@ impl AppState {
             self.auto_update_installed_tag = Some(info.tag.clone());
             self.updater.download_and_install(info);
         } else {
+            self.auto_update_installed_tag = None;
             self.updater.check_now(false);
         }
         if self.menu_visible {
@@ -457,49 +564,88 @@ impl AppState {
         }
     }
 
-    fn cycle_theme(&mut self, delta: isize) {
-        self.themes = load_all_themes();
-        if self.themes.is_empty() {
-            return;
-        }
-        let cur = self
-            .themes
-            .iter()
-            .position(|t| t.id.eq_ignore_ascii_case(&self.config.theme))
-            .unwrap_or(0) as isize;
-        let len = self.themes.len() as isize;
-        let next = ((cur + delta) % len + len) % len;
-        let id = self.themes[next as usize].id.clone();
-        self.select_theme_by_id(&id);
-    }
-
     fn open_themes_folder(&self) {
         let dir = ensure_themes_dir();
-        let wide: Vec<u16> = dir
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
+        if !dir.is_dir() {
+            return;
         }
+        spawn_shell_open(dir, true);
+    }
+
+    fn open_config_file(&self) {
+        let path = Config::config_path();
+        if !path.exists() {
+            let _ = self.config.save();
+        }
+        if !path.is_file() {
+            return;
+        }
+        spawn_shell_open(path, false);
     }
 
     fn handle_media_events(&mut self) {
         let updates = self.media.drain_updates();
         for update in updates {
-            let status_tip = format_tooltip(&update.snapshot);
-            self.tray.add_or_update(&status_tip);
-            self.current_track = Some(update.snapshot);
+            if update.trigger == TriggerKind::Cleared {
+                self.current_track = None;
+                let tip = self.current_tooltip();
+                self.tray.add_or_update(&tip);
+                if self.phase != OverlayPhase::Hidden
+                    && self.overlay_content != OverlayContent::VolumeOnly
+                {
+                    self.force_hide_immediately();
+                }
+                if self.menu_visible {
+                    self.redraw_menu();
+                }
+                continue;
+            }
 
+            let Some(mut snap) = update.snapshot else {
+                continue;
+            };
+            let meta_key = TrackMetaKey {
+                title: snap.title.trim().to_string(),
+                primary_artist: snap.primary_artist.trim().to_string(),
+                album: snap.album.trim().to_string(),
+            };
+            if let Some((ref cached_key, ref full_artists)) = self.enriched_artists
+                && *cached_key == meta_key
+            {
+                snap.artist = full_artists.clone();
+            } else if !snap.artist.contains(',') {
+                self.metadata.request_artists(
+                    &snap.title,
+                    &snap.primary_artist,
+                    &snap.album,
+                    snap.timeline.duration_secs().round() as u32,
+                );
+            }
+
+            let track_key = (snap.title.clone(), snap.artist.clone());
+            if track_key != self.last_marquee_key {
+                self.last_marquee_key = track_key;
+                self.marquee_started_at = Instant::now();
+            }
+
+            let now = Instant::now();
+            let target_prog = snap.timeline.progress(now);
+            match update.trigger {
+                TriggerKind::TrackChanged | TriggerKind::TrackRestarted => {
+                    self.timeline_anim
+                        .start_glide(target_prog, self.config.animations, now);
+                }
+                TriggerKind::Preview if self.current_track.is_none() => {
+                    self.timeline_anim.snap(target_prog);
+                }
+                _ => {}
+            }
+
+            self.current_track = Some(snap);
+            let tip = self.current_tooltip();
+            self.tray.add_or_update(&tip);
+
+            self.sync_menu_tick_rate();
             if self.menu_visible {
                 self.redraw_menu();
             }
@@ -510,21 +656,29 @@ impl AppState {
                 | TriggerKind::Played
                 | TriggerKind::Paused => {
                     if !self.config.paused {
-                        self.active_volume = None;
-                        self.overlay_content = OverlayContent::Media;
-                        unsafe {
-                            let _ = KillTimer(Some(self.tray_hwnd), TIMER_VOLUME_REVERT);
+                        // Preserve integrated volume strip if the user adjusted volume < 800ms ago.
+                        let recent_vol = self
+                            .active_volume
+                            .filter(|v| v.changed_at.elapsed() < Duration::from_millis(800));
+                        if let Some(vol) = recent_vol {
+                            self.trigger_volume_flyin(vol, OverlayContent::MediaWithVolume);
+                        } else {
+                            self.active_volume = None;
+                            self.overlay_content = OverlayContent::Media;
+                            unsafe {
+                                let _ = KillTimer(Some(self.tray_hwnd), TIMER_VOLUME_REVERT);
+                            }
+                            self.trigger_flyin(false);
                         }
-                        self.trigger_flyin(false);
                     }
                 }
                 TriggerKind::Preview => {
                     if self.pending_volume_media_preview {
                         self.pending_volume_media_preview = false;
-                        let snap = self
+                        let snap_vol = self
                             .active_volume
                             .unwrap_or_else(|| self.volume.latest_snapshot());
-                        self.trigger_volume_flyin(snap, OverlayContent::MediaWithVolume);
+                        self.trigger_volume_flyin(snap_vol, OverlayContent::MediaWithVolume);
                     } else {
                         self.active_volume = None;
                         self.overlay_content = OverlayContent::Media;
@@ -538,26 +692,153 @@ impl AppState {
                     if self.phase == OverlayPhase::Visible
                         && self.overlay_content != OverlayContent::VolumeOnly
                     {
+                        self.sync_frame_timer();
                         self.redraw_now();
                     }
                 }
+                TriggerKind::Cleared => {}
+            }
+        }
+    }
+
+    fn handle_meta_event(&mut self) {
+        let Some(ev) = self.metadata.take_result() else {
+            return;
+        };
+        self.enriched_artists = Some((ev.key.clone(), ev.artists_display.clone()));
+        let mut updated = false;
+        if let Some(ref mut track) = self.current_track {
+            let cur_key = TrackMetaKey {
+                title: track.title.trim().to_string(),
+                primary_artist: track.primary_artist.trim().to_string(),
+                album: track.album.trim().to_string(),
+            };
+            if cur_key == ev.key && track.artist != ev.artists_display {
+                track.artist = ev.artists_display;
+                self.last_marquee_key = (track.title.clone(), track.artist.clone());
+                updated = true;
+            }
+        }
+        if updated {
+            let tip = self.current_tooltip();
+            self.tray.add_or_update(&tip);
+            // Update displayed artists seamlessly without altering fly-in stay timing.
+            if self.phase == OverlayPhase::Visible
+                && self.overlay_content != OverlayContent::VolumeOnly
+            {
+                self.sync_frame_timer();
+                self.redraw_now();
+            }
+            if self.menu_visible {
+                self.redraw_menu();
+            }
+        }
+    }
+
+    fn open_current_track_in_spotify(&self) {
+        let Some(ref track) = self.current_track else {
+            return;
+        };
+        let uri = build_spotify_track_uri(track, spotify_uri_scheme_installed());
+        spawn_shell_open_uri(uri);
+    }
+
+    fn seek_track_to_secs(&mut self, target_secs: f64) {
+        let now = Instant::now();
+        let clamped = {
+            let Some(ref mut track) = self.current_track else {
+                return;
+            };
+            if !track.timeline.has_duration() {
+                return;
+            }
+            let c = track.timeline.seek_optimistic(target_secs, now);
+            let target_prog = track.timeline.progress(now);
+            self.timeline_anim
+                .start_glide(target_prog, self.config.animations, now);
+            c
+        };
+        self.media.seek_to_secs(clamped);
+
+        if self.phase == OverlayPhase::Visible {
+            self.sync_frame_timer();
+            self.redraw_now();
+            if !self.mouse_inside {
+                unsafe {
+                    let _ = SetTimer(
+                        Some(self.tray_hwnd),
+                        TIMER_AUTO_HIDE,
+                        self.config.display_duration_ms,
+                        None,
+                    );
+                }
+            }
+        }
+        self.sync_menu_tick_rate();
+        if self.menu_visible {
+            self.redraw_menu();
+        }
+    }
+
+    fn seek_track_by_delta(&mut self, delta_secs: f64) {
+        let Some(ref track) = self.current_track else {
+            return;
+        };
+        if !track.timeline.has_duration() {
+            return;
+        }
+        let now = Instant::now();
+        let cur = track.timeline.current_position(now);
+        self.seek_track_to_secs(cur + delta_secs);
+    }
+
+    fn seek_track_to_fraction(&mut self, frac: f32) {
+        let Some(ref track) = self.current_track else {
+            return;
+        };
+        if !track.timeline.has_duration() {
+            return;
+        }
+        let target = track.timeline.start_secs + track.timeline.duration_secs() * frac.clamp(0.0, 1.0) as f64;
+        self.seek_track_to_secs(target);
+    }
+
+    fn adjust_volume_by_wheel(&mut self, steps: i32) {
+        if steps == 0 {
+            return;
+        }
+        self.wheel_volume_until = Some(Instant::now() + Duration::from_millis(750));
+        let count = steps.unsigned_abs().min(5);
+        for _ in 0..count {
+            if steps > 0 {
+                self.volume.step_up();
+            } else {
+                self.volume.step_down();
             }
         }
     }
 
     fn handle_volume_events(&mut self) {
-        let events = self.volume.drain_events();
-        let Some(last) = events.into_iter().rev().find(|e| e.trigger_osd) else {
+        let Some(ev) = self.volume.take_event() else {
             return;
         };
-        if !self.config.replace_volume_osd && !self.force_volume_idle_preview {
+        if !ev.trigger_osd {
             return;
         }
-        if self.config.paused {
+        let forced_idle = self.force_volume_idle_preview;
+        self.force_volume_idle_preview = false;
+        let wheel_recent = self
+            .wheel_volume_until
+            .is_some_and(|until| Instant::now() <= until);
+
+        if !forced_idle
+            && !wheel_recent
+            && (!self.config.replace_volume_osd || self.config.paused)
+        {
             return;
         }
 
-        let desired = if self.force_volume_idle_preview {
+        let desired = if forced_idle {
             OverlayContent::VolumeOnly
         } else {
             let track_playing = self.current_track.as_ref().is_some_and(|t| t.is_playing);
@@ -571,7 +852,7 @@ impl AppState {
             }
         };
 
-        self.trigger_volume_flyin(last.snapshot, desired);
+        self.trigger_volume_flyin(ev.snapshot, desired);
     }
 
     fn trigger_volume_flyin(&mut self, vol: VolumeSnapshot, content: OverlayContent) {
@@ -622,45 +903,40 @@ impl AppState {
             );
         }
 
+        let was_hiding = self.phase == OverlayPhase::Hiding && !monitor_changed && !form_changed;
         let was_visible =
             self.phase == OverlayPhase::Visible && !monitor_changed && !form_changed;
         self.phase = OverlayPhase::Visible;
         self.overlay_content = content;
         self.active_volume = Some(vol);
         self.last_fs_check = Instant::now();
-        if !was_visible {
-            self.shown_at = Instant::now();
-        }
 
         self.redraw_now();
 
         if was_visible || !self.config.animations {
             let _ = self.compositor.snap_to_visible();
         } else {
-            let _ = self.compositor.animate_in();
+            let _ = self.compositor.animate_in(was_hiding);
         }
 
-        let frame_ms = if content == OverlayContent::VolumeOnly {
-            400
-        } else if self.config.animations {
-            33
+        let frame_ms = self.desired_frame_interval_ms();
+        self.frame_interval_ms = frame_ms;
+        let hide_ms = if content == OverlayContent::VolumeOnly {
+            self.config.display_duration_ms.min(2000)
         } else {
-            500
+            self.config.display_duration_ms
         };
+        let revert_ms = 1800u32.min(self.config.display_duration_ms.saturating_sub(400).max(500));
+
         unsafe {
             let _ = SetTimer(Some(self.tray_hwnd), TIMER_FRAME, frame_ms, None);
             if content == OverlayContent::MediaWithVolume {
-                let _ = SetTimer(Some(self.tray_hwnd), TIMER_VOLUME_REVERT, VOLUME_REVERT_MS, None);
+                let _ = SetTimer(Some(self.tray_hwnd), TIMER_VOLUME_REVERT, revert_ms, None);
             } else {
                 let _ = KillTimer(Some(self.tray_hwnd), TIMER_VOLUME_REVERT);
             }
-            if !self.mouse_inside || content == OverlayContent::VolumeOnly {
-                let _ = SetTimer(
-                    Some(self.tray_hwnd),
-                    TIMER_AUTO_HIDE,
-                    self.config.display_duration_ms,
-                    None,
-                );
+            if !self.mouse_inside || (content == OverlayContent::VolumeOnly && self.config.click_through) {
+                let _ = SetTimer(Some(self.tray_hwnd), TIMER_AUTO_HIDE, hide_ms, None);
             }
         }
     }
@@ -671,6 +947,7 @@ impl AppState {
         }
         if self.current_track.is_none() {
             self.current_track = Some(TrackSnapshot::sample_preview());
+            self.marquee_started_at = Instant::now();
         }
 
         let target = monitor_at_cursor();
@@ -716,12 +993,13 @@ impl AppState {
             );
         }
 
+        let was_hiding = self.phase == OverlayPhase::Hiding && !monitor_changed && !form_changed;
         let was_visible =
             self.phase == OverlayPhase::Visible && !monitor_changed && !form_changed;
         self.phase = OverlayPhase::Visible;
         self.last_fs_check = Instant::now();
         if !was_visible {
-            self.shown_at = Instant::now();
+            self.marquee_started_at = Instant::now();
         }
 
         self.redraw_now();
@@ -729,10 +1007,11 @@ impl AppState {
         if was_visible || !self.config.animations {
             let _ = self.compositor.snap_to_visible();
         } else {
-            let _ = self.compositor.animate_in();
+            let _ = self.compositor.animate_in(was_hiding);
         }
 
-        let frame_ms = if self.config.animations { 33 } else { 500 };
+        let frame_ms = self.desired_frame_interval_ms();
+        self.frame_interval_ms = frame_ms;
         unsafe {
             let _ = SetTimer(Some(self.tray_hwnd), TIMER_FRAME, frame_ms, None);
             if !self.mouse_inside {
@@ -740,6 +1019,53 @@ impl AppState {
                     Some(self.tray_hwnd),
                     TIMER_AUTO_HIDE,
                     self.config.display_duration_ms,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn desired_frame_interval_ms(&self) -> u32 {
+        if self.overlay_content == OverlayContent::VolumeOnly || !self.config.animations {
+            return 450;
+        }
+        if self.timeline_anim.is_gliding() {
+            return 16;
+        }
+        let is_playing = self.current_track.as_ref().is_some_and(|t| t.is_playing);
+        let long_text = self
+            .current_track
+            .as_ref()
+            .is_some_and(|t| t.title.len() > 24 || t.artist.len() > 26);
+        if is_playing || long_text { 33 } else { 450 }
+    }
+
+    fn sync_frame_timer(&mut self) {
+        if self.phase == OverlayPhase::Hidden {
+            return;
+        }
+        let want = self.desired_frame_interval_ms();
+        if want != self.frame_interval_ms {
+            self.frame_interval_ms = want;
+            unsafe {
+                let _ = SetTimer(Some(self.tray_hwnd), TIMER_FRAME, want, None);
+            }
+        }
+    }
+
+    fn sync_menu_tick_rate(&mut self) {
+        if !self.menu_visible {
+            self.menu_tick_fast = false;
+            return;
+        }
+        let want_fast = self.config.animations && self.timeline_anim.is_gliding();
+        if want_fast != self.menu_tick_fast {
+            self.menu_tick_fast = want_fast;
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.tray_hwnd),
+                    TIMER_MENU_TICK,
+                    if want_fast { 16 } else { 500 },
                     None,
                 );
             }
@@ -758,8 +1084,8 @@ impl AppState {
             return;
         }
         self.phase = OverlayPhase::Hiding;
-        self.hovered_btn = None;
-        self.pressed_btn = None;
+        self.hovered_hit = None;
+        self.pressed_hit = None;
         unsafe {
             let _ = KillTimer(Some(self.tray_hwnd), TIMER_AUTO_HIDE);
         }
@@ -775,8 +1101,10 @@ impl AppState {
         self.active_volume = None;
         self.mouse_inside = false;
         self.tracking_mouse_leave = false;
-        self.hovered_btn = None;
-        self.pressed_btn = None;
+        self.hovered_hit = None;
+        self.pressed_hit = None;
+        self.frame_interval_ms = 0;
+        self.overlay_wheel_accum = 0;
         unsafe {
             let _ = KillTimer(Some(self.tray_hwnd), TIMER_FRAME);
             let _ = KillTimer(Some(self.tray_hwnd), TIMER_AUTO_HIDE);
@@ -807,7 +1135,23 @@ impl AppState {
             }
         }
 
+        // Static standalone VolumeOnly pill doesn't need redundant D2D redraws on fullscreen-poll ticks.
+        if self.overlay_content == OverlayContent::VolumeOnly {
+            return;
+        }
+
         self.redraw_now();
+        self.sync_frame_timer();
+    }
+
+    fn recover_graphics_device(&mut self) -> bool {
+        if self.compositor.recover_device().is_err() {
+            return false;
+        }
+        self.renderer.invalidate_gpu_cache();
+        self.menu_renderer.invalidate_gpu_cache();
+        let _ = self.menu_renderer.redraw_shadow();
+        true
     }
 
     fn redraw_now(&mut self) {
@@ -820,23 +1164,25 @@ impl AppState {
                 self.renderer
                     .render_volume_only(dc, metrics, has_backdrop, vol, &theme)
             });
-            if res.is_err() && self.compositor.recover_device().is_ok() {
-                self.renderer.invalidate_gpu_cache();
-                self.menu_renderer.invalidate_gpu_cache();
+            if res.is_err() && self.recover_graphics_device() {
                 let _ = self.compositor.draw_ui(|dc, metrics, has_backdrop| {
                     self.renderer
                         .render_volume_only(dc, metrics, has_backdrop, vol, &theme)
                 });
+                if self.menu_visible {
+                    let _ = self.redraw_menu_inner();
+                }
             }
             return;
         }
 
-        let Some(ref track) = self.current_track else {
+        if self.current_track.is_none() {
             return;
-        };
+        }
         let now = Instant::now();
         let anim_secs = if self.config.animations {
-            now.saturating_duration_since(self.shown_at).as_secs_f32()
+            now.saturating_duration_since(self.marquee_started_at)
+                .as_secs_f32()
         } else {
             -1.0
         };
@@ -848,31 +1194,25 @@ impl AppState {
         } else {
             None
         };
-        let hovered = self.hovered_btn;
-        let pressed = self.pressed_btn;
+        let hovered = self.hovered_hit;
+        let pressed = self.pressed_hit;
+        let target_prog = self
+            .current_track
+            .as_ref()
+            .map(|t| t.timeline.progress(now))
+            .unwrap_or(0.0);
+        let (display_prog, glide_glow) =
+            self.timeline_anim
+                .sample(target_prog, self.config.animations, now);
+        let tl_render = TimelineRender {
+            progress: display_prog,
+            glide_glow,
+            hovered: interactive && hovered == Some(OverlayHit::ProgressBar),
+        };
 
-        let res = self.compositor.draw_ui(|dc, metrics, has_backdrop| {
-            self.renderer.render(
-                dc,
-                metrics,
-                has_backdrop,
-                track,
-                &theme,
-                volume_overlay,
-                show_time_remaining,
-                interactive,
-                hovered,
-                pressed,
-                anim_secs,
-                stay_secs,
-                now,
-            )
-        });
-
-        if res.is_err() && self.compositor.recover_device().is_ok() {
-            self.renderer.invalidate_gpu_cache();
-            self.menu_renderer.invalidate_gpu_cache();
-            let _ = self.compositor.draw_ui(|dc, metrics, has_backdrop| {
+        let res = {
+            let track = self.current_track.as_ref().unwrap();
+            self.compositor.draw_ui(|dc, metrics, has_backdrop| {
                 self.renderer.render(
                     dc,
                     metrics,
@@ -884,16 +1224,44 @@ impl AppState {
                     interactive,
                     hovered,
                     pressed,
+                    tl_render,
                     anim_secs,
                     stay_secs,
                     now,
                 )
-            });
+            })
+        };
+
+        if res.is_err() && self.recover_graphics_device() {
+            if let Some(ref track) = self.current_track {
+                let _ = self.compositor.draw_ui(|dc, metrics, has_backdrop| {
+                    self.renderer.render(
+                        dc,
+                        metrics,
+                        has_backdrop,
+                        track,
+                        &theme,
+                        volume_overlay,
+                        show_time_remaining,
+                        interactive,
+                        hovered,
+                        pressed,
+                        tl_render,
+                        anim_secs,
+                        stay_secs,
+                        now,
+                    )
+                });
+            }
+            if self.menu_visible {
+                let _ = self.redraw_menu_inner();
+            }
         }
     }
 
     fn show_menu_window(&mut self) {
         self.themes = load_all_themes();
+        self.autostart_enabled = autostart::is_enabled();
         let mon = monitor_at_cursor();
         let theme = self.active_theme();
         let _ = self.menu_renderer.update_for_theme_and_dpi(mon.dpi, &theme);
@@ -901,6 +1269,8 @@ impl AppState {
         self.menu_visible = true;
         self.menu_hovered = None;
         self.menu_pressed = None;
+        self.menu_wheel_accum = 0;
+        self.menu_tick_fast = self.config.animations && self.timeline_anim.is_gliding();
         self.redraw_menu();
 
         unsafe {
@@ -915,7 +1285,12 @@ impl AppState {
             );
             let _ = ShowWindow(self.menu_hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.menu_hwnd);
-            let _ = SetTimer(Some(self.tray_hwnd), TIMER_MENU_TICK, 500, None);
+            let _ = SetTimer(
+                Some(self.tray_hwnd),
+                TIMER_MENU_TICK,
+                if self.menu_tick_fast { 16 } else { 500 },
+                None,
+            );
         }
     }
 
@@ -924,6 +1299,8 @@ impl AppState {
         self.menu_tracking_leave = false;
         self.menu_hovered = None;
         self.menu_pressed = None;
+        self.menu_tick_fast = false;
+        self.menu_wheel_accum = 0;
         unsafe {
             let _ = KillTimer(Some(self.tray_hwnd), TIMER_MENU_TICK);
             let _ = ShowWindow(self.menu_hwnd, SW_HIDE);
@@ -939,51 +1316,82 @@ impl AppState {
     }
 
     fn redraw_menu(&mut self) {
-        let auto = autostart::is_enabled();
+        if self.redraw_menu_inner().is_err() && self.recover_graphics_device() {
+            let _ = self.redraw_menu_inner();
+        }
+    }
+
+    fn redraw_menu_inner(&mut self) -> Result<()> {
+        let now = Instant::now();
         let theme = self.active_theme();
         let update_status = self.updater.status();
-        let _ = self.menu_renderer.render(
+        let target_prog = self
+            .current_track
+            .as_ref()
+            .map(|t| t.timeline.progress(now))
+            .unwrap_or(0.0);
+        let (display_prog, glide_glow) =
+            self.timeline_anim
+                .sample(target_prog, self.config.animations, now);
+        let tl_render = TimelineRender {
+            progress: display_prog,
+            glide_glow,
+            hovered: self.menu_hovered == Some(MenuHit::ProgressBar),
+        };
+        self.menu_renderer.render(
             self.current_track.as_ref(),
             &self.config,
             &theme,
-            auto,
+            self.autostart_enabled,
             &update_status,
             self.menu_hovered,
             self.menu_pressed,
-            Instant::now(),
-        );
+            tl_render,
+            now,
+        )
     }
 
     fn apply_click_through_style(&mut self) {
         unsafe {
-            let mut ex = GetWindowLongPtrW(self.overlay_hwnd, GWL_EXSTYLE) as u32;
-            if self.config.click_through {
-                ex |= WS_EX_TRANSPARENT.0;
-                self.mouse_inside = false;
-                self.hovered_btn = None;
-                self.pressed_btn = None;
-            } else {
-                ex &= !WS_EX_TRANSPARENT.0;
+            let raw = GetWindowLongPtrW(self.overlay_hwnd, GWL_EXSTYLE);
+            if raw != 0 {
+                let mut ex = raw as u32;
+                if self.config.click_through {
+                    ex |= WS_EX_TRANSPARENT.0;
+                    self.mouse_inside = false;
+                    self.hovered_hit = None;
+                    self.pressed_hit = None;
+                } else {
+                    ex &= !WS_EX_TRANSPARENT.0;
+                }
+                SetWindowLongPtrW(self.overlay_hwnd, GWL_EXSTYLE, ex as isize);
+                let _ = SetWindowPos(
+                    self.overlay_hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
-            SetWindowLongPtrW(self.overlay_hwnd, GWL_EXSTYLE, ex as isize);
-            let _ = SetWindowPos(
-                self.overlay_hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
         }
 
         let theme = self.active_theme();
-        let metrics = LayoutMetrics::compute(
-            self.active_monitor.dpi,
-            self.config.top_margin_dp,
-            !self.config.click_through,
-            &theme,
-        );
+        let metrics = if self.overlay_content == OverlayContent::VolumeOnly {
+            LayoutMetrics::compute_volume_pill(
+                self.active_monitor.dpi,
+                self.config.top_margin_dp,
+                &theme,
+            )
+        } else {
+            LayoutMetrics::compute(
+                self.active_monitor.dpi,
+                self.config.top_margin_dp,
+                !self.config.click_through,
+                &theme,
+            )
+        };
         let _ = self
             .compositor
             .update_layout(metrics, theme.blur_radius, theme.corner_radius);
@@ -1007,27 +1415,6 @@ impl AppState {
         }
     }
 
-    fn open_config_file(&self) {
-        let _ = self.config.save();
-        let path = Config::config_path();
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-    }
-
     fn handle_tray_command(&mut self, cmd_id: u32) {
         match cmd_id {
             CMD_OPEN_MENU => self.show_menu_window(),
@@ -1040,7 +1427,7 @@ impl AppState {
             CMD_VOLUME_OSD => {
                 self.config.replace_volume_osd = !self.config.replace_volume_osd;
                 let _ = self.config.save();
-                self.volume.set_enabled(self.config.replace_volume_osd);
+                self.sync_volume_hook();
             }
             CMD_CLICK_THROUGH => {
                 self.config.click_through = !self.config.click_through;
@@ -1054,23 +1441,26 @@ impl AppState {
                 self.config.animations = !self.config.animations;
                 let _ = self.config.save();
                 if self.phase == OverlayPhase::Visible {
-                    let frame_ms = if self.config.animations { 33 } else { 500 };
+                    let frame_ms = self.desired_frame_interval_ms();
                     unsafe {
                         let _ = SetTimer(Some(self.tray_hwnd), TIMER_FRAME, frame_ms, None);
                     }
                     self.redraw_now();
                 }
             }
-            CMD_PAUSED => {
-                self.config.paused = !self.config.paused;
+            CMD_TIME_REMAINING => {
+                self.config.show_time_remaining = !self.config.show_time_remaining;
                 let _ = self.config.save();
-                if self.config.paused {
-                    self.force_hide_immediately();
+                if self.phase == OverlayPhase::Visible {
+                    self.redraw_now();
                 }
             }
+            CMD_PAUSED => self.toggle_paused(),
             CMD_AUTOSTART => {
-                let target = !autostart::is_enabled();
-                let _ = autostart::set_enabled(target);
+                let target = !self.autostart_enabled;
+                if autostart::set_enabled(target) {
+                    self.autostart_enabled = target;
+                }
             }
             CMD_AUTO_UPDATE => {
                 self.config.auto_update = !self.config.auto_update;
@@ -1079,36 +1469,25 @@ impl AppState {
                     self.updater.check_now(true);
                 }
             }
-            CMD_CHECK_UPDATE => {
-                self.trigger_manual_update_action();
-            }
+            CMD_CHECK_UPDATE => self.trigger_manual_update_action(),
             CMD_OPEN_CONFIG => self.open_config_file(),
             CMD_OPEN_THEMES => self.open_themes_folder(),
             CMD_RELOAD_CONFIG => {
                 let old_spotify = self.config.spotify_only;
                 let old_ct = self.config.click_through;
-                let old_vol = self.config.replace_volume_osd;
                 self.config = Config::load();
                 self.themes = load_all_themes();
+                self.autostart_enabled = autostart::is_enabled();
                 let theme = self.active_theme();
                 if self.config.spotify_only != old_spotify {
                     self.media.set_spotify_only(self.config.spotify_only);
                 }
-                if self.config.replace_volume_osd != old_vol {
-                    self.volume.set_enabled(self.config.replace_volume_osd);
-                }
+                self.sync_volume_hook();
+                let tip = self.current_tooltip();
+                self.tray.set_paused_visual(self.config.paused, &tip);
                 if self.config.click_through != old_ct {
                     self.apply_click_through_style();
                 }
-                let metrics = LayoutMetrics::compute(
-                    self.active_monitor.dpi,
-                    self.config.top_margin_dp,
-                    !self.config.click_through,
-                    &theme,
-                );
-                let _ = self
-                    .compositor
-                    .update_layout(metrics, theme.blur_radius, theme.corner_radius);
                 let _ = self
                     .menu_renderer
                     .update_for_theme_and_dpi(self.menu_renderer.metrics.dpi, &theme);
@@ -1138,15 +1517,25 @@ impl AppState {
         }
     }
 
-    fn handle_menu_click(&mut self, zone: MenuHit) {
+    fn handle_menu_click(&mut self, zone: MenuHit, card_x: f32) {
         match zone {
             MenuHit::BtnMinimize | MenuHit::BtnClose => {
                 self.hide_menu_window();
                 return;
             }
+            MenuHit::PausedBadge => self.toggle_paused(),
             MenuHit::MediaPrev => self.media.skip_previous(),
             MenuHit::MediaPlayPause => self.media.toggle_play_pause(),
             MenuHit::MediaNext => self.media.skip_next(),
+            MenuHit::OpenTrack => {
+                self.open_current_track_in_spotify();
+                return;
+            }
+            MenuHit::ProgressBar => {
+                let frac = MenuWindowRenderer::progress_fraction_at(card_x);
+                self.seek_track_to_fraction(frac);
+                return;
+            }
             MenuHit::ThemePrev => {
                 self.cycle_theme(-1);
                 return;
@@ -1171,18 +1560,21 @@ impl AppState {
             MenuHit::ToggleVolumeOsd => {
                 self.config.replace_volume_osd = !self.config.replace_volume_osd;
                 let _ = self.config.save();
-                self.volume.set_enabled(self.config.replace_volume_osd);
+                self.sync_volume_hook();
             }
             MenuHit::ToggleClickThrough => {
                 self.config.click_through = !self.config.click_through;
                 let _ = self.config.save();
                 self.apply_click_through_style();
+                if !self.config.click_through {
+                    self.media.request_preview();
+                }
             }
             MenuHit::ToggleAnimations => {
                 self.config.animations = !self.config.animations;
                 let _ = self.config.save();
                 if self.phase == OverlayPhase::Visible {
-                    let frame_ms = if self.config.animations { 33 } else { 500 };
+                    let frame_ms = self.desired_frame_interval_ms();
                     unsafe {
                         let _ = SetTimer(Some(self.tray_hwnd), TIMER_FRAME, frame_ms, None);
                     }
@@ -1197,8 +1589,10 @@ impl AppState {
                 }
             }
             MenuHit::ToggleAutostart => {
-                let target = !autostart::is_enabled();
-                let _ = autostart::set_enabled(target);
+                let target = !self.autostart_enabled;
+                if autostart::set_enabled(target) {
+                    self.autostart_enabled = target;
+                }
             }
             MenuHit::ToggleAutoUpdate => {
                 self.config.auto_update = !self.config.auto_update;
@@ -1228,8 +1622,9 @@ impl AppState {
         }
     }
 
-    fn show_tray_menu(&mut self) {
+    fn build_tray_menu_state(&mut self) -> OwnedTrayMenuState {
         self.themes = load_all_themes();
+        self.autostart_enabled = autostart::is_enabled();
         let status_line = match self.current_track {
             Some(ref t) if !t.artist.is_empty() => format!("{} — {}", t.title, t.artist),
             Some(ref t) => t.title.clone(),
@@ -1241,7 +1636,7 @@ impl AppState {
                 }
             }
         };
-        let theme_items: Vec<(String, String)> = self
+        let themes: Vec<(String, String)> = self
             .themes
             .iter()
             .map(|t| (t.id.clone(), t.name.clone()))
@@ -1251,23 +1646,26 @@ impl AppState {
             UpdateStatus::Checking => "Checking for Updates...".to_string(),
             UpdateStatus::Downloading(tag) => format!("Downloading {}...", tag),
             UpdateStatus::Installing(tag) => format!("Installing {}...", tag),
-            _ => "Check for Updates".to_string(),
+            UpdateStatus::UpToDate => format!("Up to Date (v{})", env!("CARGO_PKG_VERSION")),
+            UpdateStatus::Error(_) => "Update Failed · Retry".to_string(),
+            UpdateStatus::Idle => "Check for Updates".to_string(),
         };
-        let state = TrayMenuState {
-            status_line: &status_line,
+        OwnedTrayMenuState {
+            hwnd: self.tray_hwnd,
+            status_line,
             spotify_only: self.config.spotify_only,
             replace_volume_osd: self.config.replace_volume_osd,
             click_through: self.config.click_through,
             animations: self.config.animations,
+            show_time_remaining: self.config.show_time_remaining,
             paused: self.config.paused,
-            autostart: autostart::is_enabled(),
+            autostart: self.autostart_enabled,
             auto_update: self.config.auto_update,
             display_duration_ms: self.config.display_duration_ms,
-            update_menu_label: &update_menu_label,
-            active_theme_id: &self.config.theme,
-            themes: &theme_items,
-        };
-        self.tray.show_context_menu(&state);
+            update_menu_label,
+            active_theme_id: self.config.theme.clone(),
+            themes,
+        }
     }
 
     fn client_point_to_pill_dp(&self, client_x: i32, client_y: i32) -> Option<(f32, f32)> {
@@ -1279,11 +1677,32 @@ impl AppState {
         Some(((client_x - l) as f32 / s, (client_y - t) as f32 / s))
     }
 
+    fn overlay_hit_rects(&self) -> OverlayHitRects {
+        let theme = self.active_theme();
+        OverlayHitRects::for_layout(
+            self.compositor.metrics,
+            &theme,
+            !self.config.click_through,
+            self.config.show_time_remaining,
+        )
+    }
+
+    fn hit_test_overlay(&self, client_x: i32, client_y: i32) -> Option<(OverlayHit, f32)> {
+        if self.overlay_content == OverlayContent::VolumeOnly {
+            return None;
+        }
+        let has_timeline = self
+            .current_track
+            .as_ref()
+            .is_some_and(|t| t.timeline.has_duration());
+        let has_vol = self.overlay_content == OverlayContent::MediaWithVolume;
+        let rects = self.overlay_hit_rects();
+        self.client_point_to_pill_dp(client_x, client_y)
+            .and_then(|(x, y)| rects.hit_test(x, y, has_timeline, has_vol).map(|h| (h, x)))
+    }
+
     fn on_overlay_mouse_move(&mut self, client_x: i32, client_y: i32) {
-        if self.config.click_through
-            || self.phase != OverlayPhase::Visible
-            || self.overlay_content == OverlayContent::VolumeOnly
-        {
+        if self.config.click_through || self.phase != OverlayPhase::Visible {
             return;
         }
         if !self.tracking_mouse_leave {
@@ -1305,11 +1724,9 @@ impl AppState {
             }
         }
 
-        let new_hover = self
-            .client_point_to_pill_dp(client_x, client_y)
-            .and_then(|(x, y)| ButtonRects::for_metrics(self.compositor.metrics).hit_test(x, y));
-        if new_hover != self.hovered_btn {
-            self.hovered_btn = new_hover;
+        let new_hover = self.hit_test_overlay(client_x, client_y).map(|(h, _)| h);
+        if new_hover != self.hovered_hit {
+            self.hovered_hit = new_hover;
             self.redraw_now();
         }
     }
@@ -1317,8 +1734,9 @@ impl AppState {
     fn on_overlay_mouse_leave(&mut self) {
         self.mouse_inside = false;
         self.tracking_mouse_leave = false;
-        self.hovered_btn = None;
-        self.pressed_btn = None;
+        self.hovered_hit = None;
+        self.pressed_hit = None;
+        self.overlay_wheel_accum = 0;
         if self.phase == OverlayPhase::Visible {
             self.redraw_now();
             unsafe {
@@ -1339,10 +1757,8 @@ impl AppState {
         {
             return;
         }
-        self.pressed_btn = self
-            .client_point_to_pill_dp(client_x, client_y)
-            .and_then(|(x, y)| ButtonRects::for_metrics(self.compositor.metrics).hit_test(x, y));
-        if self.pressed_btn.is_some() {
+        self.pressed_hit = self.hit_test_overlay(client_x, client_y).map(|(h, _)| h);
+        if self.pressed_hit.is_some() {
             self.redraw_now();
         }
     }
@@ -1354,21 +1770,173 @@ impl AppState {
         {
             return;
         }
-        let target = self
-            .client_point_to_pill_dp(client_x, client_y)
-            .and_then(|(x, y)| ButtonRects::for_metrics(self.compositor.metrics).hit_test(x, y));
-        let fired = self.pressed_btn.take();
-        if let Some(btn) = fired
-            && Some(btn) == target
+        let target = self.hit_test_overlay(client_x, client_y);
+        let fired = self.pressed_hit.take();
+        if let Some(hit_zone) = fired
+            && let Some((rel_zone, x_dp)) = target
+            && hit_zone == rel_zone
         {
-            match btn {
-                ControlButton::Prev => self.media.skip_previous(),
-                ControlButton::PlayPause => self.media.toggle_play_pause(),
-                ControlButton::Next => self.media.skip_next(),
+            match hit_zone {
+                OverlayHit::Prev => self.media.skip_previous(),
+                OverlayHit::PlayPause => self.media.toggle_play_pause(),
+                OverlayHit::Next => self.media.skip_next(),
+                OverlayHit::OpenTrack => self.open_current_track_in_spotify(),
+                OverlayHit::ProgressBar => {
+                    let frac = self.overlay_hit_rects().progress_fraction_at(x_dp);
+                    self.seek_track_to_fraction(frac);
+                    return;
+                }
             }
         }
         self.redraw_now();
     }
+
+    fn on_overlay_wheel(&mut self, screen_x: i32, screen_y: i32, delta: i16) {
+        if self.config.click_through || self.phase != OverlayPhase::Visible {
+            return;
+        }
+        self.overlay_wheel_accum = self.overlay_wheel_accum.saturating_add(delta as i32);
+        let steps = self.overlay_wheel_accum / 120;
+        if steps == 0 {
+            return;
+        }
+        self.overlay_wheel_accum -= steps * 120;
+
+        let mut pt = POINT { x: screen_x, y: screen_y };
+        let _ = unsafe { ScreenToClient(self.overlay_hwnd, &mut pt) };
+        let over_progress = self
+            .hit_test_overlay(pt.x, pt.y)
+            .is_some_and(|(h, _)| h == OverlayHit::ProgressBar);
+
+        if over_progress {
+            self.seek_track_by_delta(steps as f64 * 5.0);
+        } else {
+            self.adjust_volume_by_wheel(steps);
+        }
+    }
+
+    fn on_menu_wheel(&mut self, screen_x: i32, screen_y: i32, delta: i16) {
+        self.menu_wheel_accum = self.menu_wheel_accum.saturating_add(delta as i32);
+        let steps = self.menu_wheel_accum / 120;
+        if steps == 0 {
+            return;
+        }
+        self.menu_wheel_accum -= steps * 120;
+
+        let mut pt = POINT { x: screen_x, y: screen_y };
+        let _ = unsafe { ScreenToClient(self.menu_hwnd, &mut pt) };
+        let Some((dx, dy)) = self.menu_renderer.client_to_card_dp(pt.x, pt.y) else {
+            return;
+        };
+        if !MenuWindowRenderer::is_in_now_playing_card(dx, dy) {
+            return;
+        }
+        let has_track = self.current_track.is_some();
+        let has_tl = self
+            .current_track
+            .as_ref()
+            .is_some_and(|t| t.timeline.has_duration());
+        let hit = MenuWindowRenderer::hit_test_card_dp(dx, dy, self.config.paused, has_track, has_tl);
+        if hit == Some(MenuHit::ProgressBar) {
+            self.seek_track_by_delta(steps as f64 * 5.0);
+        } else {
+            self.adjust_volume_by_wheel(steps);
+        }
+    }
+}
+
+fn spotify_uri_scheme_installed() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
+            w!("spotify"),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegCloseKey(hkey);
+            return true;
+        }
+        false
+    }
+}
+
+fn build_spotify_track_uri(track: &TrackSnapshot, has_desktop_scheme: bool) -> String {
+    let title = track.title.trim();
+    let artist = if !track.primary_artist.trim().is_empty() {
+        track.primary_artist.trim()
+    } else {
+        track.artist.trim()
+    };
+    let raw_query = match (title.is_empty(), artist.is_empty()) {
+        (false, false) => format!("{title} {artist}"),
+        (false, true) => title.to_string(),
+        (true, false) => artist.to_string(),
+        (true, true) => String::new(),
+    };
+    let capped: String = raw_query.chars().take(120).collect();
+    let encoded = percent_encode_uri_component(&capped);
+    if has_desktop_scheme {
+        if encoded.is_empty() {
+            "spotify:".to_string()
+        } else {
+            format!("spotify:search:{encoded}")
+        }
+    } else if encoded.is_empty() {
+        "https://open.spotify.com/".to_string()
+    } else {
+        format!("https://open.spotify.com/search/{encoded}")
+    }
+}
+
+/// Opens a strictly validated `spotify:` or `https://open.spotify.com/` URI off the UI thread.
+fn spawn_shell_open_uri(uri: String) {
+    let allowed = uri.starts_with("spotify:") || uri.starts_with("https://open.spotify.com/");
+    if !allowed
+        || uri.bytes().any(|b| {
+            !(b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'%' | b'-' | b'_' | b'~'))
+        })
+    {
+        return;
+    }
+    let _ = thread::Builder::new().name("gliss-uri".into()).spawn(move || {
+        let wide: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    });
+}
+
+/// Runs ShellExecuteW off the UI thread with proper UTF-16 `OsStrExt::encode_wide`.
+fn spawn_shell_open(path: PathBuf, explore_dir: bool) {
+    let _ = thread::Builder::new().name("gliss-open".into()).spawn(move || {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let verb = if explore_dir { w!("explore") } else { w!("open") };
+        unsafe {
+            ShellExecuteW(
+                None,
+                verb,
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    });
 }
 
 fn format_tooltip(track: &TrackSnapshot) -> String {
@@ -1386,6 +1954,9 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Prepare modal tray popup state OUTSIDE APP borrow so messages keep flowing while open.
+    let mut pending_tray_menu: Option<OwnedTrayMenuState> = None;
+
     let handled = APP.with(|cell| {
         let Ok(mut borrow) = cell.try_borrow_mut() else {
             return None;
@@ -1395,11 +1966,7 @@ unsafe extern "system" fn tray_wnd_proc(
         };
 
         if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
-            let tip = app
-                .current_track
-                .as_ref()
-                .map(format_tooltip)
-                .unwrap_or_else(|| "Gliss — Now Playing".to_string());
+            let tip = app.current_tooltip();
             app.tray.recreate_after_explorer_restart(&tip);
             return Some(LRESULT(0));
         }
@@ -1409,8 +1976,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 app.handle_media_events();
                 Some(LRESULT(0))
             }
+            WM_APP_META_EVENT => {
+                app.handle_meta_event();
+                Some(LRESULT(0))
+            }
             WM_APP_VOLUME_KEY => {
-                app.volume.handle_swallowed_vk(wparam.0 as u16);
+                app.volume.handle_swallowed_vk(wparam.0 as u32);
                 Some(LRESULT(0))
             }
             WM_APP_VOLUME_EVENT => {
@@ -1424,7 +1995,9 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_APP_TRAY => {
                 let mouse_msg = (lparam.0 & 0xFFFF) as u32;
                 match mouse_msg {
-                    WM_RBUTTONUP => app.show_tray_menu(),
+                    WM_RBUTTONUP => {
+                        pending_tray_menu = Some(app.build_tray_menu_state());
+                    }
                     WM_LBUTTONUP => app.toggle_menu_window(),
                     _ => {}
                 }
@@ -1442,19 +2015,18 @@ unsafe extern "system" fn tray_wnd_proc(
                 unsafe { PostQuitMessage(0) };
                 Some(LRESULT(0))
             }
-            WM_COMMAND => {
-                let cmd_id = (wparam.0 & 0xFFFF) as u32;
-                app.handle_tray_command(cmd_id);
-                Some(LRESULT(0))
-            }
             WM_TIMER => {
                 match wparam.0 {
                     TIMER_FRAME => app.on_frame_tick(),
                     TIMER_AUTO_HIDE => app.begin_hide(),
                     TIMER_FINISH_HIDE => app.finish_hide(),
                     TIMER_MENU_TICK => {
-                        if app.menu_visible {
+                        if app.menu_visible
+                            && (app.timeline_anim.is_gliding()
+                                || app.current_track.as_ref().is_some_and(|t| t.is_playing))
+                        {
                             app.redraw_menu();
+                            app.sync_menu_tick_rate();
                         }
                     }
                     TIMER_UPDATE_INIT => {
@@ -1467,7 +2039,11 @@ unsafe extern "system" fn tray_wnd_proc(
                     }
                     TIMER_UPDATE_PERIODIC => {
                         if app.config.auto_update {
-                            app.updater.check_now(true);
+                            if app.updater.available_release().is_some() {
+                                app.maybe_run_deferred_auto_update();
+                            } else {
+                                app.updater.check_now(true);
+                            }
                         }
                     }
                     TIMER_VOLUME_REVERT => {
@@ -1487,12 +2063,36 @@ unsafe extern "system" fn tray_wnd_proc(
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE => {
-                let tip = app
-                    .current_track
-                    .as_ref()
-                    .map(format_tooltip)
-                    .unwrap_or_else(|| "Gliss — Now Playing".to_string());
+                // Only rebuild tray icon & accent cache on Windows theme/color changes.
+                let is_color_set = if lparam.0 != 0 {
+                    let s = unsafe { PCWSTR(lparam.0 as *const u16).to_string().unwrap_or_default() };
+                    s.eq_ignore_ascii_case("ImmersiveColorSet")
+                } else {
+                    false
+                };
+                if is_color_set {
+                    invalidate_windows_accent_cache();
+                    let tip = app.current_tooltip();
+                    app.tray.refresh_theme(&tip);
+                    if app.menu_visible {
+                        app.redraw_menu();
+                    }
+                    if app.phase == OverlayPhase::Visible {
+                        app.redraw_now();
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_DWMCOLORIZATIONCOLORCHANGED | WM_DISPLAYCHANGE => {
+                invalidate_windows_accent_cache();
+                let tip = app.current_tooltip();
                 app.tray.refresh_theme(&tip);
+                if app.menu_visible {
+                    app.redraw_menu();
+                }
+                if app.phase == OverlayPhase::Visible {
+                    app.redraw_now();
+                }
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
@@ -1502,6 +2102,20 @@ unsafe extern "system" fn tray_wnd_proc(
             _ => None,
         }
     });
+
+    // Execute modal TrackPopupMenuEx strictly OUTSIDE APP borrow!
+    if let Some(menu_state) = pending_tray_menu {
+        if let Some(cmd_id) = TrayIcon::show_context_menu_blocking(&menu_state) {
+            APP.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut()
+                    && let Some(app) = borrow.as_mut()
+                {
+                    app.handle_tray_command(cmd_id);
+                }
+            });
+        }
+        return LRESULT(0);
+    }
 
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
@@ -1516,10 +2130,12 @@ unsafe extern "system" fn overlay_wnd_proc(
         msg,
         WM_MOUSEACTIVATE
             | WM_NCHITTEST
+            | WM_SETCURSOR
             | WM_MOUSEMOVE
             | WM_MOUSELEAVE
             | WM_LBUTTONDOWN
             | WM_LBUTTONUP
+            | WM_MOUSEWHEEL
     ) {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -1538,10 +2154,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if app.config.click_through || app.phase != OverlayPhase::Visible {
                     return Some(LRESULT(HTTRANSPARENT as isize));
                 }
-                let mut pt = POINT {
-                    x: (lparam.0 as i32) << 16 >> 16,
-                    y: (lparam.0 as i32) >> 16,
-                };
+                let (sx, sy) = lparam_xy(lparam);
+                let mut pt = POINT { x: sx, y: sy };
                 let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
                 if app.client_point_to_pill_dp(pt.x, pt.y).is_some() {
                     Some(LRESULT(HTCLIENT as isize))
@@ -1549,9 +2163,25 @@ unsafe extern "system" fn overlay_wnd_proc(
                     Some(LRESULT(HTTRANSPARENT as isize))
                 }
             }
+            WM_SETCURSOR => {
+                let hit_code = (lparam.0 & 0xFFFF) as u32;
+                if hit_code == HTCLIENT {
+                    let cur = if app.hovered_hit.is_some() {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    };
+                    unsafe {
+                        if let Ok(c) = LoadCursorW(None, cur) {
+                            SetCursor(Some(c));
+                        }
+                    }
+                    return Some(LRESULT(1));
+                }
+                None
+            }
             WM_MOUSEMOVE => {
-                let x = (lparam.0 as i32) << 16 >> 16;
-                let y = (lparam.0 as i32) >> 16;
+                let (x, y) = lparam_xy(lparam);
                 app.on_overlay_mouse_move(x, y);
                 Some(LRESULT(0))
             }
@@ -1560,15 +2190,19 @@ unsafe extern "system" fn overlay_wnd_proc(
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
-                let x = (lparam.0 as i32) << 16 >> 16;
-                let y = (lparam.0 as i32) >> 16;
+                let (x, y) = lparam_xy(lparam);
                 app.on_overlay_lbutton_down(x, y);
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
-                let x = (lparam.0 as i32) << 16 >> 16;
-                let y = (lparam.0 as i32) >> 16;
+                let (x, y) = lparam_xy(lparam);
                 app.on_overlay_lbutton_up(x, y);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as u16) as i16;
+                let (sx, sy) = lparam_xy(lparam);
+                app.on_overlay_wheel(sx, sy, delta);
                 Some(LRESULT(0))
             }
             _ => None,
@@ -1586,12 +2220,20 @@ unsafe extern "system" fn menu_wnd_proc(
 ) -> LRESULT {
     if !matches!(
         msg,
-        WM_NCHITTEST | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN
+        WM_CLOSE
+            | WM_DPICHANGED
+            | WM_NCHITTEST
+            | WM_SETCURSOR
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_KEYDOWN
     ) {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
-    // Handle drag trigger outside the RefCell borrow so WM_MOVE/WM_WINDOWPOSCHANGING never conflict.
     let mut start_drag = false;
 
     let handled = APP.with(|cell| {
@@ -1603,17 +2245,63 @@ unsafe extern "system" fn menu_wnd_proc(
         };
 
         match msg {
+            WM_CLOSE => {
+                // Alt+F4 hides cleanly instead of destroying menu_hwnd permanently.
+                app.hide_menu_window();
+                Some(LRESULT(0))
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                let theme = app.active_theme();
+                if new_dpi >= 96 && app.menu_renderer.update_for_theme_and_dpi(new_dpi, &theme).is_ok() {
+                    let m = app.menu_renderer.metrics;
+                    let (left, top) = if lparam.0 != 0 {
+                        let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                        (suggested.left, suggested.top)
+                    } else {
+                        let r = m.centered_rect(monitor_at_cursor());
+                        (r.left, r.top)
+                    };
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            left,
+                            top,
+                            m.host_w_px.round() as i32,
+                            m.host_h_px.round() as i32,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    app.redraw_menu();
+                }
+                Some(LRESULT(0))
+            }
             WM_NCHITTEST => {
-                let mut pt = POINT {
-                    x: (lparam.0 as i32) << 16 >> 16,
-                    y: (lparam.0 as i32) >> 16,
-                };
+                let (sx, sy) = lparam_xy(lparam);
+                let mut pt = POINT { x: sx, y: sy };
                 let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
                 if app.menu_renderer.client_to_card_dp(pt.x, pt.y).is_some() {
                     Some(LRESULT(HTCLIENT as isize))
                 } else {
                     Some(LRESULT(HTTRANSPARENT as isize))
                 }
+            }
+            WM_SETCURSOR => {
+                let hit_code = (lparam.0 & 0xFFFF) as u32;
+                if hit_code == HTCLIENT {
+                    let cur = match app.menu_hovered {
+                        Some(MenuHit::TitleDrag) | None => IDC_ARROW,
+                        Some(_) => IDC_HAND,
+                    };
+                    unsafe {
+                        if let Ok(c) = LoadCursorW(None, cur) {
+                            SetCursor(Some(c));
+                        }
+                    }
+                    return Some(LRESULT(1));
+                }
+                None
             }
             WM_MOUSEMOVE => {
                 if !app.menu_tracking_leave {
@@ -1628,21 +2316,19 @@ unsafe extern "system" fn menu_wnd_proc(
                         let _ = TrackMouseEvent(&mut tme);
                     }
                 }
-                let x = (lparam.0 as i32) << 16 >> 16;
-                let y = (lparam.0 as i32) >> 16;
+                let (x, y) = lparam_xy(lparam);
+                let paused = app.config.paused;
+                let has_track = app.current_track.is_some();
+                let has_tl = app
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.timeline.has_duration());
                 let zone = app
                     .menu_renderer
                     .client_to_card_dp(x, y)
-                    .and_then(|(dx, dy)| MenuWindowRenderer::hit_test_card_dp(dx, dy));
-                let cur = match zone {
-                    Some(MenuHit::TitleDrag) | None => IDC_ARROW,
-                    Some(_) => IDC_HAND,
-                };
-                unsafe {
-                    if let Ok(c) = LoadCursorW(None, cur) {
-                        SetCursor(Some(c));
-                    }
-                }
+                    .and_then(|(dx, dy)| {
+                        MenuWindowRenderer::hit_test_card_dp(dx, dy, paused, has_track, has_tl)
+                    });
                 if zone != app.menu_hovered {
                     app.menu_hovered = zone;
                     app.redraw_menu();
@@ -1653,16 +2339,24 @@ unsafe extern "system" fn menu_wnd_proc(
                 app.menu_tracking_leave = false;
                 app.menu_hovered = None;
                 app.menu_pressed = None;
+                app.menu_wheel_accum = 0;
                 app.redraw_menu();
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
-                let x = (lparam.0 as i32) << 16 >> 16;
-                let y = (lparam.0 as i32) >> 16;
+                let (x, y) = lparam_xy(lparam);
+                let paused = app.config.paused;
+                let has_track = app.current_track.is_some();
+                let has_tl = app
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.timeline.has_duration());
                 let zone = app
                     .menu_renderer
                     .client_to_card_dp(x, y)
-                    .and_then(|(dx, dy)| MenuWindowRenderer::hit_test_card_dp(dx, dy));
+                    .and_then(|(dx, dy)| {
+                        MenuWindowRenderer::hit_test_card_dp(dx, dy, paused, has_track, has_tl)
+                    });
                 if zone == Some(MenuHit::TitleDrag) {
                     start_drag = true;
                 } else {
@@ -1672,19 +2366,31 @@ unsafe extern "system" fn menu_wnd_proc(
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
-                let x = (lparam.0 as i32) << 16 >> 16;
-                let y = (lparam.0 as i32) >> 16;
-                let zone = app
-                    .menu_renderer
-                    .client_to_card_dp(x, y)
-                    .and_then(|(dx, dy)| MenuWindowRenderer::hit_test_card_dp(dx, dy));
+                let (x, y) = lparam_xy(lparam);
+                let paused = app.config.paused;
+                let has_track = app.current_track.is_some();
+                let has_tl = app
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.timeline.has_duration());
+                let hit_info = app.menu_renderer.client_to_card_dp(x, y).and_then(|(dx, dy)| {
+                    MenuWindowRenderer::hit_test_card_dp(dx, dy, paused, has_track, has_tl)
+                        .map(|z| (z, dx))
+                });
                 if let Some(pressed) = app.menu_pressed.take()
-                    && Some(pressed) == zone
+                    && let Some((zone, card_x)) = hit_info
+                    && pressed == zone
                 {
-                    app.handle_menu_click(pressed);
+                    app.handle_menu_click(pressed, card_x);
                 } else {
                     app.redraw_menu();
                 }
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as u16) as i16;
+                let (sx, sy) = lparam_xy(lparam);
+                app.on_menu_wheel(sx, sy, delta);
                 Some(LRESULT(0))
             }
             WM_KEYDOWN => {
@@ -1700,10 +2406,37 @@ unsafe extern "system" fn menu_wnd_proc(
     if start_drag {
         unsafe {
             let _ = ReleaseCapture();
-            SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION_WPARAM)), Some(LPARAM(0)));
+            SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                Some(WPARAM(HTCAPTION_WPARAM)),
+                Some(LPARAM(0)),
+            );
         }
         return LRESULT(0);
     }
 
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_safe_spotify_desktop_and_web_uris() {
+        let mut snap = TrackSnapshot::sample_preview();
+        snap.title = "Exit 2.0".into();
+        snap.primary_artist = "Lil Lano".into();
+        snap.artist = "Lil Lano, Trippie Boi".into();
+
+        assert_eq!(
+            build_spotify_track_uri(&snap, true),
+            "spotify:search:Exit%202.0%20Lil%20Lano"
+        );
+        assert_eq!(
+            build_spotify_track_uri(&snap, false),
+            "https://open.spotify.com/search/Exit%202.0%20Lil%20Lano"
+        );
+    }
 }

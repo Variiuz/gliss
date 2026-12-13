@@ -8,11 +8,10 @@ use windows::UI::Composition::{
     CompositionEffectSourceParameter, CompositionGraphicsDevice, CompositionRoundedRectangleGeometry,
     Compositor, ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{HWND, POINT, SIZE};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_CREATION_PROPERTIES, D2D1_DEBUG_LEVEL_NONE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_THREADING_MODE_SINGLE_THREADED, D2D1CreateFactory,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext,
+    ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -221,8 +220,9 @@ impl GlassCompositor {
         let glass_container = compositor.CreateContainerVisual()?;
         glass_container.SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
 
+        let clamped_corner = corner_radius_dp.min(metrics.pill_h_dp * 0.5);
         let clip_geometry = compositor.CreateRoundedRectangleGeometry()?;
-        let r_px = corner_radius_dp * metrics.scale;
+        let r_px = clamped_corner * metrics.scale;
         if metrics.dock_top {
             clip_geometry.SetOffset(Vector2::new(0.0, -r_px))?;
             clip_geometry.SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px + r_px))?;
@@ -282,7 +282,7 @@ impl GlassCompositor {
             has_live_backdrop,
             metrics,
             blur_radius,
-            corner_radius_dp,
+            corner_radius_dp: clamped_corner,
         };
         let _ = this.redraw_shadow();
         Ok(this)
@@ -316,10 +316,6 @@ impl GlassCompositor {
             || self.metrics.dock_top != metrics.dock_top;
         let blur_changed = (self.blur_radius - blur_radius).abs() > 0.25
             || (self.metrics.scale - metrics.scale).abs() > 0.01;
-
-        self.metrics = metrics;
-        self.blur_radius = blur_radius;
-        self.corner_radius_dp = clamped_corner;
 
         if size_changed || corner_changed {
             self.host_root
@@ -369,7 +365,14 @@ impl GlassCompositor {
                 self.ui_visual
                     .SetSize(Vector2::new(metrics.pill_w_px, metrics.pill_h_px))?;
             }
+        }
 
+        // Commit state only after all fallible Composition calls succeed so device-reset errors retry cleanly.
+        self.metrics = metrics;
+        self.blur_radius = blur_radius;
+        self.corner_radius_dp = clamped_corner;
+
+        if size_changed || corner_changed {
             let _ = self.redraw_shadow();
         }
 
@@ -399,7 +402,8 @@ impl GlassCompositor {
     }
 
     /// GPU-composited smooth slide-in + micro-scale + fade-in from top-center.
-    pub fn animate_in(&self) -> Result<()> {
+    /// When `from_hiding` is true, omits keyframe `0.0` so DWM smoothly reverses from current state.
+    pub fn animate_in(&self, from_hiding: bool) -> Result<()> {
         let ease_out = self
             .compositor
             .CreateCubicBezierEasingFunction(Vector2::new(0.16, 1.0), Vector2::new(0.30, 1.0))?;
@@ -408,24 +412,31 @@ impl GlassCompositor {
         let end_y = self.metrics.top_margin_px;
 
         let offset_anim = self.compositor.CreateVector3KeyFrameAnimation()?;
-        offset_anim.InsertKeyFrame(0.0, Vector3::new(self.metrics.pill_left_px, start_y, 0.0))?;
+        if !from_hiding {
+            offset_anim
+                .InsertKeyFrame(0.0, Vector3::new(self.metrics.pill_left_px, start_y, 0.0))?;
+        }
         offset_anim.InsertKeyFrameWithEasingFunction(
             1.0,
             Vector3::new(self.metrics.pill_left_px, end_y, 0.0),
             &ease_out,
         )?;
-        offset_anim.SetDuration(ms(380))?;
+        offset_anim.SetDuration(ms(if from_hiding { 260 } else { 380 }))?;
         offset_anim.SetIterationBehavior(AnimationIterationBehavior::Count)?;
 
         let scale_anim = self.compositor.CreateVector3KeyFrameAnimation()?;
-        scale_anim.InsertKeyFrame(0.0, Vector3::new(0.94, 0.94, 1.0))?;
+        if !from_hiding {
+            scale_anim.InsertKeyFrame(0.0, Vector3::new(0.94, 0.94, 1.0))?;
+        }
         scale_anim.InsertKeyFrameWithEasingFunction(1.0, Vector3::new(1.0, 1.0, 1.0), &ease_out)?;
-        scale_anim.SetDuration(ms(360))?;
+        scale_anim.SetDuration(ms(if from_hiding { 240 } else { 360 }))?;
 
         let opacity_anim = self.compositor.CreateScalarKeyFrameAnimation()?;
-        opacity_anim.InsertKeyFrame(0.0, 0.0)?;
+        if !from_hiding {
+            opacity_anim.InsertKeyFrame(0.0, 0.0)?;
+        }
         opacity_anim.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease_out)?;
-        opacity_anim.SetDuration(ms(230))?;
+        opacity_anim.SetDuration(ms(if from_hiding { 180 } else { 230 }))?;
 
         self.pill_root.StartAnimation(h!("Offset"), &offset_anim)?;
         self.pill_root.StartAnimation(h!("Scale"), &scale_anim)?;
@@ -485,22 +496,20 @@ impl GlassCompositor {
             ));
         }
         let res = draw_fn(&dc, self.metrics, self.has_live_backdrop);
-        unsafe {
-            let _ = interop.EndDraw();
-        }
-        res
+        let end_res = unsafe { interop.EndDraw() };
+        res.and(end_res)
     }
 
-    /// Re-initializes the underlying Direct3D/Direct2D devices after a GPU reset.
+    /// Re-initializes the underlying Direct3D/Direct2D devices after a GPU reset while
+    /// preserving `self.d2d_factory` so device-independent geometries/stroke styles stay valid.
     pub fn recover_device(&mut self) -> Result<()> {
-        let (d3d_device, d2d_factory, d2d_device) = create_graphics_devices()?;
+        let (d3d_device, d2d_device) = create_d3d_and_d2d_device(&self.d2d_factory)?;
         let graphics_interop: windows::Win32::System::WinRT::Composition::ICompositionGraphicsDeviceInterop =
             self.graphics_device.cast()?;
         unsafe {
             graphics_interop.SetRenderingDevice(&d2d_device)?;
         }
         self._d3d_device = d3d_device;
-        self.d2d_factory = d2d_factory;
         self.d2d_device = d2d_device;
         let _ = self.redraw_shadow();
         Ok(())
@@ -532,23 +541,24 @@ impl GlassCompositor {
             let pad = self.metrics.shadow_pad_px / s;
             let w = self.metrics.pill_w_dp;
             let h = self.metrics.pill_h_dp;
+            let brush = dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.01 },
+                None,
+            )?;
 
-            // Smooth 24-layer Gaussian-weighted elevation shadow (zero banding on bright backgrounds).
+            // Smooth 24-layer Gaussian-weighted elevation shadow reusing one solid brush.
             const STEPS: usize = 24;
             for i in 0..STEPS {
                 let t = i as f32 / (STEPS - 1) as f32; // 0.0 (outer) -> 1.0 (inner)
                 let spread = 17.0 * (1.0 - t);
                 let dy = 6.5 * (1.0 - t) + 0.5;
                 let alpha = 0.008 + 0.022 * t * t;
-                let brush = dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
-                    },
-                    None,
-                )?;
+                brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: alpha,
+                });
                 let top_edge = if self.metrics.dock_top {
                     pad - self.corner_radius_dp
                 } else {
@@ -568,10 +578,8 @@ impl GlassCompositor {
             }
             Ok(())
         };
-        unsafe {
-            let _ = interop.EndDraw();
-        }
-        res
+        let end_res = unsafe { interop.EndDraw() };
+        res.and(end_res)
     }
 
     pub fn pill_rect_in_client_px(&self) -> (i32, i32, i32, i32) {
@@ -581,17 +589,16 @@ impl GlassCompositor {
         let b = t + self.metrics.pill_h_px.round() as i32;
         (l, t, r, b)
     }
-
-    #[allow(dead_code)]
-    pub fn host_size_px(&self) -> SIZE {
-        SIZE {
-            cx: self.metrics.host_w_px.round() as i32,
-            cy: self.metrics.host_h_px.round() as i32,
-        }
-    }
 }
 
 fn create_graphics_devices() -> Result<(ID3D11Device, ID2D1Factory1, ID2D1Device)> {
+    let d2d_factory: ID2D1Factory1 =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+    let (d3d_device, d2d_device) = create_d3d_and_d2d_device(&d2d_factory)?;
+    Ok((d3d_device, d2d_factory, d2d_device))
+}
+
+fn create_d3d_and_d2d_device(d2d_factory: &ID2D1Factory1) -> Result<(ID3D11Device, ID2D1Device)> {
     let feature_levels = [
         D3D_FEATURE_LEVEL_11_1,
         D3D_FEATURE_LEVEL_11_0,
@@ -630,16 +637,8 @@ fn create_graphics_devices() -> Result<(ID3D11Device, ID2D1Factory1, ID2D1Device
     }
     let d3d_device = d3d_device.ok_or_else(windows_core::Error::from_thread)?;
     let dxgi_device: IDXGIDevice = d3d_device.cast()?;
-
-    let d2d_factory: ID2D1Factory1 =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
-    let _unused = D2D1_CREATION_PROPERTIES {
-        threadingMode: D2D1_THREADING_MODE_SINGLE_THREADED,
-        debugLevel: D2D1_DEBUG_LEVEL_NONE,
-        options: D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    };
     let d2d_device = unsafe { d2d_factory.CreateDevice(&dxgi_device)? };
-    Ok((d3d_device, d2d_factory, d2d_device))
+    Ok((d3d_device, d2d_device))
 }
 
 fn create_host_blur_brush(

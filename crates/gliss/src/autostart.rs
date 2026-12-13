@@ -1,7 +1,9 @@
 use std::env;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -14,12 +16,28 @@ pub fn is_enabled() -> bool {
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_READ, &mut hkey).is_err() {
             return false;
         }
-        let mut size = 0u32;
-        let exists =
-            RegQueryValueExW(hkey, VALUE_NAME, None, None, None, Some(&mut size)).is_ok()
-                && size > 2;
+        let mut reg_type = REG_VALUE_TYPE(0);
+        let mut buf = [0u16; 520];
+        let mut size = (buf.len() * 2) as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            VALUE_NAME,
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok();
         let _ = RegCloseKey(hkey);
-        exists
+        if !ok || reg_type != REG_SZ || size <= 2 {
+            return false;
+        }
+        let wlen = ((size as usize) / 2).min(buf.len());
+        let val = String::from_utf16_lossy(&buf[..wlen])
+            .trim_end_matches('\0')
+            .trim()
+            .to_ascii_lowercase();
+        val.contains("gliss.exe")
     }
 }
 
@@ -40,8 +58,10 @@ pub fn set_enabled(enable: bool) -> bool {
 
         let ok = if enable {
             if let Ok(exe) = env::current_exe() {
-                let cmd = format!("\"{}\"", exe.display());
-                let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut cmd = OsString::from("\"");
+                cmd.push(exe.as_os_str());
+                cmd.push("\"");
+                let wide: Vec<u16> = cmd.encode_wide().chain(std::iter::once(0)).collect();
                 let bytes =
                     std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
                 RegSetValueExW(hkey, VALUE_NAME, Some(0), REG_SZ, Some(bytes)).is_ok()
@@ -49,7 +69,6 @@ pub fn set_enabled(enable: bool) -> bool {
                 false
             }
         } else {
-            // Deleting a non-existent value is still considered disabled.
             let _ = RegDeleteValueW(hkey, VALUE_NAME);
             true
         };

@@ -1,12 +1,14 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{FreeLibrary, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject, GetDC, ReleaseDC,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
@@ -18,8 +20,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx,
+    PostMessageW, SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
 };
 use windows_core::{PCSTR, PCWSTR, w};
 
@@ -39,6 +41,7 @@ pub const CMD_ANIMATIONS: u32 = 1009;
 pub const CMD_AUTO_UPDATE: u32 = 1010;
 pub const CMD_CHECK_UPDATE: u32 = 1011;
 pub const CMD_VOLUME_OSD: u32 = 1012;
+pub const CMD_TIME_REMAINING: u32 = 1013;
 pub const CMD_QUIT: u32 = 1099;
 pub const CMD_THEME_BASE: u32 = 2000;
 pub const CMD_DURATION_BASE: u32 = 2100;
@@ -46,54 +49,66 @@ pub const CMD_DURATION_BASE: u32 = 2100;
 pub const DURATION_PRESETS_MS: &[u32] = &[1500, 2000, 2500, 3200, 4000, 5000, 7000, 10000];
 
 /// Opts Win32 context menus into Windows 11 native dark theme via uxtheme ordinals 135 & 136.
+/// Strictly loads from System32 and releases the module handle cleanly.
 pub fn enable_native_dark_menus() {
     unsafe {
-        let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) else {
+        let Ok(uxtheme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else {
             return;
         };
         // Ordinal 135: SetPreferredAppMode(PreferredAppMode::AllowDark = 1)
         if let Some(proc) = GetProcAddress(uxtheme, PCSTR(135usize as *const u8)) {
-            let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(proc);
-            let _ = set_mode(1); // AllowDark (follows Windows dark/light theme natively)
+            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc);
+            let _ = set_mode(1);
         }
         // Ordinal 136: FlushMenuThemes()
         if let Some(proc) = GetProcAddress(uxtheme, PCSTR(136usize as *const u8)) {
-            let flush: extern "system" fn() = std::mem::transmute(proc);
+            let flush: unsafe extern "system" fn() = std::mem::transmute(proc);
             flush();
         }
+        let _ = FreeLibrary(uxtheme);
     }
 }
 
-pub struct TrayMenuState<'a> {
-    pub status_line: &'a str,
+/// Owned snapshot of tray menu state so `TrackPopupMenuEx` runs completely outside `APP`'s RefCell borrow.
+pub struct OwnedTrayMenuState {
+    pub hwnd: HWND,
+    pub status_line: String,
     pub spotify_only: bool,
     pub replace_volume_osd: bool,
     pub click_through: bool,
     pub animations: bool,
+    pub show_time_remaining: bool,
     pub paused: bool,
     pub autostart: bool,
     pub auto_update: bool,
     pub display_duration_ms: u32,
-    pub update_menu_label: &'a str,
-    pub active_theme_id: &'a str,
-    pub themes: &'a [(String, String)],
+    pub update_menu_label: String,
+    pub active_theme_id: String,
+    pub themes: Vec<(String, String)>,
 }
 
 pub struct TrayIcon {
     hwnd: HWND,
     icon: HICON,
     added: bool,
+    paused_visual: bool,
 }
 
 impl TrayIcon {
-    pub fn new(hwnd: HWND) -> Self {
-        let icon = create_adaptive_tray_icon();
+    pub fn new(hwnd: HWND, paused: bool) -> Self {
+        let icon = create_adaptive_tray_icon(paused);
         let mut this = Self {
             hwnd,
             icon,
             added: false,
+            paused_visual: paused,
         };
-        this.add_or_update("Gliss — Now Playing");
+        this.add_or_update(if paused {
+            "Gliss — Paused"
+        } else {
+            "Gliss — Now Playing"
+        });
         this
     }
 
@@ -110,8 +125,12 @@ impl TrayIcon {
         write_wide_fixed(&mut nid.szTip, tooltip);
 
         unsafe {
-            let action = if self.added { NIM_MODIFY } else { NIM_ADD };
-            if Shell_NotifyIconW(action, &nid).as_bool() {
+            if self.added {
+                if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                    // Explorer may have restarted; fall back to NIM_ADD cleanly.
+                    self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                }
+            } else if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
                 self.added = true;
             }
         }
@@ -122,9 +141,22 @@ impl TrayIcon {
         self.refresh_theme(tooltip);
     }
 
+    pub fn set_paused_visual(&mut self, paused: bool, tooltip: &str) {
+        if self.paused_visual == paused {
+            self.add_or_update(tooltip);
+            return;
+        }
+        self.paused_visual = paused;
+        self.rebuild_icon(tooltip);
+    }
+
     pub fn refresh_theme(&mut self, tooltip: &str) {
         enable_native_dark_menus();
-        let new_icon = create_adaptive_tray_icon();
+        self.rebuild_icon(tooltip);
+    }
+
+    fn rebuild_icon(&mut self, tooltip: &str) {
+        let new_icon = create_adaptive_tray_icon(self.paused_visual);
         if !new_icon.0.is_null() {
             let old = self.icon;
             self.icon = new_icon;
@@ -137,13 +169,15 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self, state: &TrayMenuState<'_>) {
+    /// Displays the context menu using `TPM_RETURNCMD` outside any `APP` borrow,
+    /// returning the selected command ID (if any) for clean post-modal dispatch.
+    pub fn show_context_menu_blocking(state: &OwnedTrayMenuState) -> Option<u32> {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
-                return;
+                return None;
             };
 
-            let header = to_wide(state.status_line);
+            let header = to_wide(&state.status_line);
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(header.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -153,7 +187,7 @@ impl TrayIcon {
             if let Ok(theme_sub) = CreatePopupMenu() {
                 for (idx, (id, name)) in state.themes.iter().take(64).enumerate() {
                     let label = to_wide(name);
-                    let checked = id.eq_ignore_ascii_case(state.active_theme_id);
+                    let checked = id.eq_ignore_ascii_case(&state.active_theme_id);
                     let _ = AppendMenuW(
                         theme_sub,
                         MF_STRING | check_flag(checked),
@@ -168,12 +202,9 @@ impl TrayIcon {
                     CMD_OPEN_THEMES as usize,
                     w!("Open Themes Folder..."),
                 );
-                let _ = AppendMenuW(
-                    menu,
-                    MF_POPUP,
-                    theme_sub.0 as usize,
-                    w!("Theme"),
-                );
+                if AppendMenuW(menu, MF_POPUP, theme_sub.0 as usize, w!("Theme")).is_err() {
+                    let _ = DestroyMenu(theme_sub);
+                }
             }
 
             if let Ok(dur_sub) = CreatePopupMenu() {
@@ -193,7 +224,9 @@ impl TrayIcon {
                         PCWSTR(label.as_ptr()),
                     );
                 }
-                let _ = AppendMenuW(menu, MF_POPUP, dur_sub.0 as usize, w!("Stay Duration"));
+                if AppendMenuW(menu, MF_POPUP, dur_sub.0 as usize, w!("Stay Duration")).is_err() {
+                    let _ = DestroyMenu(dur_sub);
+                }
             }
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -223,6 +256,12 @@ impl TrayIcon {
             );
             let _ = AppendMenuW(
                 menu,
+                MF_STRING | check_flag(state.show_time_remaining),
+                CMD_TIME_REMAINING as usize,
+                w!("Show Time Remaining"),
+            );
+            let _ = AppendMenuW(
+                menu,
                 MF_STRING | check_flag(state.paused),
                 CMD_PAUSED as usize,
                 w!("Pause Fly-Ins"),
@@ -241,35 +280,27 @@ impl TrayIcon {
             );
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let upd_w = to_wide(state.update_menu_label);
+            let upd_w = to_wide(&state.update_menu_label);
             let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE as usize, PCWSTR(upd_w.as_ptr()));
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_OPEN_CONFIG as usize,
-                w!("Open Config"),
-            );
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_RELOAD_CONFIG as usize,
-                w!("Reload Config"),
-            );
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG as usize, w!("Open Config"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD_CONFIG as usize, w!("Reload Config"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit Gliss"));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenuEx(
-                menu,
-                (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON).0,
-                pt.x,
-                pt.y,
-                self.hwnd,
-                None,
-            );
+            let _ = SetForegroundWindow(state.hwnd);
+            let flags = (TPM_LEFTALIGN
+                | TPM_BOTTOMALIGN
+                | TPM_RIGHTBUTTON
+                | TPM_RETURNCMD
+                | TPM_NONOTIFY)
+                .0;
+            let cmd = TrackPopupMenuEx(menu, flags, pt.x, pt.y, state.hwnd, None).0 as u32;
+            // Win32 KB135788: post WM_NULL so the taskbar tray popup dismisses cleanly on click-away.
+            let _ = PostMessageW(Some(state.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
+            if cmd != 0 { Some(cmd) } else { None }
         }
     }
 }
@@ -327,8 +358,8 @@ fn is_light_taskbar() -> bool {
     }
 }
 
-/// Renders a razor-sharp adaptive monochrome 3-bar Gliss waveform HICON sized for the taskbar DPI.
-fn create_adaptive_tray_icon() -> HICON {
+/// Renders a razor-sharp adaptive monochrome 3-bar Gliss waveform HICON (dimmed when paused).
+fn create_adaptive_tray_icon(paused: bool) -> HICON {
     unsafe {
         let dpi = GetDpiForSystem().max(96);
         let size = GetSystemMetricsForDpi(SM_CXSMICON, dpi).clamp(16, 64) as u32;
@@ -338,12 +369,13 @@ fn create_adaptive_tray_icon() -> HICON {
         } else {
             (0.95f32, 0.97f32, 1.0f32)
         };
+        let alpha_scale = if paused { 0.42f32 } else { 1.0f32 };
 
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: size as i32,
-                biHeight: -(size as i32), // top-down DIB
+                biHeight: -(size as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -385,7 +417,7 @@ fn create_adaptive_tray_icon() -> HICON {
                             }
                         }
                     }
-                    let a = (alpha_acc / 16.0).clamp(0.0, 1.0);
+                    let a = ((alpha_acc / 16.0) * alpha_scale).clamp(0.0, 1.0);
                     let idx = ((row * size + col) * 4) as usize;
                     pixels[idx] = (fg_b * a * 255.0 + 0.5) as u8;
                     pixels[idx + 1] = (fg_g * a * 255.0 + 0.5) as u8;

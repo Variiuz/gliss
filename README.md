@@ -2,15 +2,15 @@
 
 ![Gliss](assets/gliss_hero_banner.jpg)
 
-A minimal, native Windows 11 frosted-glass **Now Playing & Volume** fly-in built in pure Rust (`windows` crate only — zero third-party deps, ~627 KB).
+A minimal, native Windows 11 frosted-glass **Now Playing & Volume** fly-in built in pure Rust (`windows` crate only — zero third-party deps, ~670 KB).
 
 ## Highlights
 
 - **Real Windows 11 Frosted Glass** — GPU-composited live desktop blur with album art flowing into the glass across the fly-in, control center, and installer.
 - **Form-Factor Themes** — Switch live between **Liquid Glass**, **Dynamic Notch**, **Micro Pill**, **Vinyl Deck**, **Glassed OG**, **Windows 11**, **Frosted Light**, or drop custom `*.ini` themes into `%APPDATA%\Gliss\themes\`.
 - **Adaptive Volume OSD** — Replaces the default Windows 11 volume pop-in cleanly (`WH_KEYBOARD_LL` + CoreAudio): morphs into the Now Playing pill when playing, or slides in a sleek themed Volume pill when idle.
-- **Non-Obstructive & Fullscreen-Safe** — Click-through by default (toggleable for interactive controls), zero focus stealing, multi-monitor & PerMonitorV2 DPI aware, and hidden automatically over fullscreen games and videos.
-- **Spotify First, Zero Setup** — Powered by Windows SMTC (Spotify-only by default, optional All Windows Media), full featured-artist marquee scroll, customizable stay duration (`1.5s–10s`), animations toggle, and built-in SHA-256 auto-updater.
+- **Interactive When You Want It** — Click-through by default; turn it off for Prev/Play/Next buttons, click cover/title to open in Spotify, click or scroll the timeline to seek, and scroll anywhere else on the pill for volume. Always zero focus stealing and hidden automatically over fullscreen games and videos.
+- **Spotify First, Multi-Artist & Smooth Timeline** — Powered by Windows SMTC with live multi-artist enrichment + edge-fade marquee, silky animated timeline glides on skip/restart/seek, customizable stay duration (`1.5s–10s`), animations toggle, and built-in SHA-256 auto-updater.
 
 ## Install
 

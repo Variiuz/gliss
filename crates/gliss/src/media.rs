@@ -1,6 +1,6 @@
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
@@ -13,9 +13,10 @@ use windows::Media::Control::{
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
+    GUID_ContainerFormatPng, GUID_ContainerFormatWebp, GUID_WICPixelFormat32bppPBGRA,
+    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
@@ -23,6 +24,11 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUnini
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const WM_APP_MEDIA_EVENT: u32 = 0x8000 + 101;
+const MAX_INBOX_EVENTS: usize = 32;
+const MAX_SMTC_TEXT_CHARS: usize = 256;
+const MAX_THUMB_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_THUMB_DIM: u32 = 4096;
+const MAX_THUMB_PIXELS: u64 = 16_777_216;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerKind {
@@ -33,6 +39,7 @@ pub enum TriggerKind {
     Paused,
     ArtworkOnly,
     Preview,
+    Cleared,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,12 +115,28 @@ impl TimelineState {
         }
         (self.end_secs - self.current_position(now)).max(0.0)
     }
+
+    pub fn duration_secs(&self) -> f64 {
+        if !self.has_duration() {
+            0.0
+        } else {
+            (self.end_secs - self.start_secs).max(0.0)
+        }
+    }
+
+    pub fn seek_optimistic(&mut self, target_secs: f64, now: Instant) -> f64 {
+        let clamped = target_secs.clamp(self.start_secs, self.end_secs);
+        self.base_position_secs = clamped;
+        self.captured_at = now;
+        clamped
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct TrackSnapshot {
     pub title: String,
     pub artist: String,
+    pub primary_artist: String,
     pub album: String,
     pub source_app: String,
     pub is_playing: bool,
@@ -126,6 +149,7 @@ impl TrackSnapshot {
         Self {
             title: "Midnight City".to_string(),
             artist: "M83".to_string(),
+            primary_artist: "M83".to_string(),
             album: "Hurry Up, We're Dreaming".to_string(),
             source_app: "Spotify.exe".to_string(),
             is_playing: true,
@@ -144,7 +168,7 @@ impl TrackSnapshot {
 #[derive(Debug, Clone)]
 pub struct MediaUpdate {
     pub trigger: TriggerKind,
-    pub snapshot: TrackSnapshot,
+    pub snapshot: Option<TrackSnapshot>,
 }
 
 #[derive(Debug)]
@@ -158,12 +182,14 @@ enum MediaCmd {
     TogglePlayPause,
     SkipNext,
     SkipPrevious,
+    SeekToSecs(f64),
     Shutdown,
 }
 
 pub struct MediaController {
     cmd_tx: Sender<MediaCmd>,
     inbox: Arc<Mutex<Vec<MediaUpdate>>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl MediaController {
@@ -174,13 +200,18 @@ impl MediaController {
         let tx_bg = cmd_tx.clone();
         let hwnd_raw = notify_hwnd.0 as isize;
 
-        let _ = thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("gliss-smtc".into())
             .spawn(move || {
                 run_smtc_worker(hwnd_raw, spotify_only, tx_bg, cmd_rx, inbox_bg);
-            });
+            })
+            .ok();
 
-        Self { cmd_tx, inbox }
+        Self {
+            cmd_tx,
+            inbox,
+            worker,
+        }
     }
 
     pub fn drain_updates(&self) -> Vec<MediaUpdate> {
@@ -208,8 +239,21 @@ impl MediaController {
         let _ = self.cmd_tx.send(MediaCmd::SkipPrevious);
     }
 
-    pub fn shutdown(&self) {
+    pub fn seek_to_secs(&self, pos_secs: f64) {
+        let _ = self.cmd_tx.send(MediaCmd::SeekToSecs(pos_secs));
+    }
+
+    pub fn shutdown(&mut self) {
         let _ = self.cmd_tx.send(MediaCmd::Shutdown);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MediaController {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -221,8 +265,8 @@ struct ActiveSession {
     timeline_token: i64,
 }
 
-impl ActiveSession {
-    fn detach(self) {
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
         let _ = self.session.RemoveMediaPropertiesChanged(self.props_token);
         let _ = self.session.RemovePlaybackInfoChanged(self.playback_token);
         let _ = self.session.RemoveTimelinePropertiesChanged(self.timeline_token);
@@ -238,16 +282,39 @@ struct WorkerState {
     initialized: bool,
     pending_artwork_retry: Option<Instant>,
     artwork_retries_left: u8,
+    artwork_suspect: bool,
 }
 
 impl WorkerState {
-    fn emit(&self, trigger: TriggerKind, snapshot: TrackSnapshot) {
+    fn emit(&self, trigger: TriggerKind, snapshot: Option<TrackSnapshot>) {
         {
             let mut guard = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_INBOX_EVENTS {
+                let excess = guard.len() + 1 - MAX_INBOX_EVENTS;
+                guard.drain(0..excess);
+            }
             guard.push(MediaUpdate { trigger, snapshot });
         }
         unsafe {
             let _ = PostMessageW(Some(self.notify_hwnd), WM_APP_MEDIA_EVENT, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn clear_session_state(&mut self) {
+        self.pending_artwork_retry = None;
+        self.artwork_retries_left = 0;
+        self.artwork_suspect = false;
+        if self.last_snapshot.take().is_some() {
+            self.emit(TriggerKind::Cleared, None);
+        }
+    }
+}
+
+struct RoInitGuard(bool);
+impl Drop for RoInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { RoUninitialize() };
         }
     }
 }
@@ -259,40 +326,50 @@ fn run_smtc_worker(
     rx: Receiver<MediaCmd>,
     inbox: Arc<Mutex<Vec<MediaUpdate>>>,
 ) {
-    let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+    // RoInitGuard drops LAST, guaranteeing all WinRT/COM objects (manager, active, wic)
+    // release cleanly BEFORE RoUninitialize() runs.
+    let _ro_guard = RoInitGuard(unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok());
+    run_smtc_inner(hwnd_raw, spotify_only, tx, rx, inbox);
+}
+
+fn run_smtc_inner(
+    hwnd_raw: isize,
+    spotify_only: bool,
+    tx: Sender<MediaCmd>,
+    rx: Receiver<MediaCmd>,
+    inbox: Arc<Mutex<Vec<MediaUpdate>>>,
+) {
     let wic: Option<IWICImagingFactory> =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
 
-    let manager = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+    let Ok(manager) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .and_then(|op| op.join())
-    {
-        Ok(m) => m,
-        Err(_) => {
-            if ro_ok {
-                unsafe { RoUninitialize() };
-            }
-            return;
-        }
+    else {
+        return;
     };
 
-    // Subscribe to manager-level session list changes.
+    // Subscribe to manager-level session list changes (revoked explicitly on exit).
     let tx_sess = tx.clone();
-    let _sess_token = manager.SessionsChanged(&TypedEventHandler::<
-        GlobalSystemMediaTransportControlsSessionManager,
-        SessionsChangedEventArgs,
-    >::new(move |_, _| {
-        let _ = tx_sess.send(MediaCmd::RefreshSessions);
-        Ok(())
-    }));
+    let sess_token = manager
+        .SessionsChanged(&TypedEventHandler::<
+            GlobalSystemMediaTransportControlsSessionManager,
+            SessionsChangedEventArgs,
+        >::new(move |_, _| {
+            let _ = tx_sess.send(MediaCmd::RefreshSessions);
+            Ok(())
+        }))
+        .ok();
 
     let tx_curr = tx.clone();
-    let _curr_token = manager.CurrentSessionChanged(&TypedEventHandler::<
-        GlobalSystemMediaTransportControlsSessionManager,
-        CurrentSessionChangedEventArgs,
-    >::new(move |_, _| {
-        let _ = tx_curr.send(MediaCmd::RefreshSessions);
-        Ok(())
-    }));
+    let curr_token = manager
+        .CurrentSessionChanged(&TypedEventHandler::<
+            GlobalSystemMediaTransportControlsSessionManager,
+            CurrentSessionChangedEventArgs,
+        >::new(move |_, _| {
+            let _ = tx_curr.send(MediaCmd::RefreshSessions);
+            Ok(())
+        }))
+        .ok();
 
     let mut state = WorkerState {
         notify_hwnd: HWND(hwnd_raw as *mut _),
@@ -303,6 +380,7 @@ fn run_smtc_worker(
         initialized: false,
         pending_artwork_retry: None,
         artwork_retries_left: 0,
+        artwork_suspect: false,
     };
 
     let mut active: Option<ActiveSession> = select_session(&manager, state.spotify_only, &tx);
@@ -342,10 +420,9 @@ fn run_smtc_worker(
                 MediaCmd::SetSpotifyOnly(flag) => {
                     if state.spotify_only != flag {
                         state.spotify_only = flag;
-                        if let Some(old) = active.take() {
-                            old.detach();
-                        }
-                        state.last_snapshot = None;
+                        drop(active.take());
+                        pending_prop_debounce = None;
+                        state.clear_session_state();
                         state.initialized = false;
                         active = select_session(&manager, state.spotify_only, &tx);
                         if let Some(ref act) = active {
@@ -355,21 +432,27 @@ fn run_smtc_worker(
                     }
                 }
                 MediaCmd::RefreshSessions => {
-                    let prev_app = active.as_ref().map(|a| a.app_id.clone());
                     let new_cand = find_matching_session(&manager, state.spotify_only);
-                    let new_app = new_cand
-                        .as_ref()
-                        .and_then(|s| s.SourceAppUserModelId().ok())
-                        .map(|h| h.to_string());
+                    // Compare actual COM session identity so restarting Spotify re-attaches cleanly.
+                    let same_session = match (&active, &new_cand) {
+                        (Some(act), Some(cand)) => act.session == *cand,
+                        (None, None) => true,
+                        _ => false,
+                    };
 
-                    if prev_app != new_app || (active.is_none() && new_cand.is_some()) {
-                        if let Some(old) = active.take() {
-                            old.detach();
-                        }
-                        active = new_cand.and_then(|s| attach_session(s, &tx));
-                        if let Some(ref act) = active {
-                            pending_prop_debounce = Some(Instant::now() + Duration::from_millis(80));
-                            let _ = act;
+                    if !same_session {
+                        active = None;
+                        pending_prop_debounce = None;
+                        if let Some(cand) = new_cand {
+                            active = attach_session(cand, &tx);
+                            if active.is_some() {
+                                pending_prop_debounce =
+                                    Some(Instant::now() + Duration::from_millis(80));
+                            } else {
+                                state.clear_session_state();
+                            }
+                        } else {
+                            state.clear_session_state();
                         }
                     }
                 }
@@ -378,12 +461,17 @@ fn run_smtc_worker(
                     pending_prop_debounce = Some(Instant::now() + Duration::from_millis(95));
                 }
                 MediaCmd::PollPlayback => {
-                    if let Some(ref act) = active {
+                    // Coalesce into active property debounce so playback bursts don't bypass it.
+                    if pending_prop_debounce.is_none()
+                        && let Some(ref act) = active
+                    {
                         poll_session(&mut state, act, false, false);
                     }
                 }
                 MediaCmd::PollTimeline => {
-                    if let Some(ref act) = active {
+                    if pending_prop_debounce.is_none()
+                        && let Some(ref act) = active
+                    {
                         poll_session(&mut state, act, true, false);
                     }
                 }
@@ -394,7 +482,7 @@ fn run_smtc_worker(
                     if let Some(ref act) = active {
                         poll_session(&mut state, act, false, true);
                     } else {
-                        state.emit(TriggerKind::Preview, TrackSnapshot::sample_preview());
+                        state.emit(TriggerKind::Preview, Some(TrackSnapshot::sample_preview()));
                     }
                 }
                 MediaCmd::TogglePlayPause => {
@@ -410,6 +498,12 @@ fn run_smtc_worker(
                 MediaCmd::SkipPrevious => {
                     if let Some(ref act) = active {
                         let _ = act.session.TrySkipPreviousAsync();
+                    }
+                }
+                MediaCmd::SeekToSecs(pos_secs) => {
+                    if let Some(ref act) = active {
+                        let ticks = (pos_secs.max(0.0) * 10_000_000.0).round() as i64;
+                        let _ = act.session.TryChangePlaybackPositionAsync(ticks);
                     }
                 }
             }
@@ -435,11 +529,12 @@ fn run_smtc_worker(
         }
     }
 
-    if let Some(old) = active.take() {
-        old.detach();
+    drop(active);
+    if let Some(tok) = sess_token {
+        let _ = manager.RemoveSessionsChanged(tok);
     }
-    if ro_ok {
-        unsafe { RoUninitialize() };
+    if let Some(tok) = curr_token {
+        let _ = manager.RemoveCurrentSessionChanged(tok);
     }
 }
 
@@ -516,26 +611,35 @@ fn attach_session(
         .ok()?;
 
     let tx_pb = tx.clone();
-    let playback_token = session
-        .PlaybackInfoChanged(&TypedEventHandler::<
-            GlobalSystemMediaTransportControlsSession,
-            PlaybackInfoChangedEventArgs,
-        >::new(move |_, _| {
-            let _ = tx_pb.send(MediaCmd::PollPlayback);
-            Ok(())
-        }))
-        .ok()?;
+    let playback_token = match session.PlaybackInfoChanged(&TypedEventHandler::<
+        GlobalSystemMediaTransportControlsSession,
+        PlaybackInfoChangedEventArgs,
+    >::new(move |_, _| {
+        let _ = tx_pb.send(MediaCmd::PollPlayback);
+        Ok(())
+    })) {
+        Ok(tok) => tok,
+        Err(_) => {
+            let _ = session.RemoveMediaPropertiesChanged(props_token);
+            return None;
+        }
+    };
 
     let tx_tl = tx.clone();
-    let timeline_token = session
-        .TimelinePropertiesChanged(&TypedEventHandler::<
-            GlobalSystemMediaTransportControlsSession,
-            TimelinePropertiesChangedEventArgs,
-        >::new(move |_, _| {
-            let _ = tx_tl.send(MediaCmd::PollTimeline);
-            Ok(())
-        }))
-        .ok()?;
+    let timeline_token = match session.TimelinePropertiesChanged(&TypedEventHandler::<
+        GlobalSystemMediaTransportControlsSession,
+        TimelinePropertiesChangedEventArgs,
+    >::new(move |_, _| {
+        let _ = tx_tl.send(MediaCmd::PollTimeline);
+        Ok(())
+    })) {
+        Ok(tok) => tok,
+        Err(_) => {
+            let _ = session.RemoveMediaPropertiesChanged(props_token);
+            let _ = session.RemovePlaybackInfoChanged(playback_token);
+            return None;
+        }
+    };
 
     Some(ActiveSession {
         session,
@@ -563,8 +667,15 @@ fn poll_session(
     let is_paused =
         playback_status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused;
 
-    // Ignore Closed / Stopped / Changing transient states unless forcing preview.
+    // Clear stale track state when player closes or stops cleanly.
     if !is_playing && !is_paused && !force_preview {
+        if matches!(
+            playback_status,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed
+                | GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped
+        ) {
+            state.clear_session_state();
+        }
         return;
     }
 
@@ -592,7 +703,7 @@ fn poll_session(
         } else {
             TriggerKind::Silent
         };
-        state.emit(trigger, updated);
+        state.emit(trigger, Some(updated));
         return;
     }
 
@@ -608,18 +719,18 @@ fn poll_session(
                     .last_snapshot
                     .clone()
                     .unwrap_or_else(TrackSnapshot::sample_preview);
-                state.emit(TriggerKind::Preview, fallback);
+                state.emit(TriggerKind::Preview, Some(fallback));
             }
             return;
         }
     };
 
-    let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
-    let raw_artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-    let raw_album_artist = props.AlbumArtist().map(|s| s.to_string()).unwrap_or_default();
-    let raw_subtitle = props.Subtitle().map(|s| s.to_string()).unwrap_or_default();
-    let artist = normalize_artists(&raw_artist, &raw_album_artist, &raw_subtitle);
-    let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+    let title = cap_text(&props.Title().map(|s| s.to_string()).unwrap_or_default());
+    let raw_artist = cap_text(&props.Artist().map(|s| s.to_string()).unwrap_or_default());
+    let raw_album_artist = cap_text(&props.AlbumArtist().map(|s| s.to_string()).unwrap_or_default());
+    let raw_subtitle = cap_text(&props.Subtitle().map(|s| s.to_string()).unwrap_or_default());
+    let artist = cap_text(&normalize_artists(&raw_artist, &raw_album_artist, &raw_subtitle));
+    let album = cap_text(&props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default());
 
     if title.trim().is_empty() {
         if force_preview {
@@ -627,7 +738,7 @@ fn poll_session(
                 .last_snapshot
                 .clone()
                 .unwrap_or_else(TrackSnapshot::sample_preview);
-            state.emit(TriggerKind::Preview, fallback);
+            state.emit(TriggerKind::Preview, Some(fallback));
         }
         return;
     }
@@ -636,8 +747,11 @@ fn poll_session(
     let same_track = prev
         .map(|p| p.title == title && p.artist == artist && p.source_app == active.app_id)
         .unwrap_or(false);
+    let prev_art_hash = prev.and_then(|p| p.artwork.as_ref()).map(|a| a.hash);
+    let prev_album = prev.map(|p| p.album.as_str()).unwrap_or("");
 
     let artwork = if same_track
+        && !state.artwork_suspect
         && let Some(existing_art) = prev.and_then(|p| p.artwork.clone())
     {
         Some(existing_art)
@@ -646,10 +760,18 @@ fn poll_session(
             .Thumbnail()
             .ok()
             .and_then(|thumb| decode_thumbnail(state.wic.as_ref(), &thumb));
-        if fetched.is_none() {
-            state.pending_artwork_retry = Some(Instant::now() + Duration::from_millis(220));
+        let looks_stale = !same_track
+            && fetched
+                .as_ref()
+                .is_some_and(|art| prev_art_hash == Some(art.hash))
+            && !album.is_empty()
+            && !album.eq_ignore_ascii_case(prev_album);
+        if fetched.is_none() || looks_stale {
+            state.artwork_suspect = true;
+            state.pending_artwork_retry = Some(Instant::now() + Duration::from_millis(240));
             state.artwork_retries_left = 2;
         } else {
+            state.artwork_suspect = false;
             state.pending_artwork_retry = None;
             state.artwork_retries_left = 0;
         }
@@ -675,6 +797,8 @@ fn poll_session(
             is_playing,
         ) {
             TriggerKind::TrackRestarted
+        } else if artwork.as_ref().map(|a| a.hash) != prev_art_hash {
+            TriggerKind::ArtworkOnly
         } else {
             TriggerKind::Silent
         }
@@ -682,9 +806,16 @@ fn poll_session(
         TriggerKind::TrackChanged
     };
 
+    let primary_artist = if raw_artist.trim().is_empty() {
+        artist.clone()
+    } else {
+        raw_artist.trim().to_string()
+    };
+
     let snapshot = TrackSnapshot {
         title,
         artist,
+        primary_artist,
         album,
         source_app: active.app_id.clone(),
         is_playing,
@@ -693,30 +824,47 @@ fn poll_session(
     };
 
     state.last_snapshot = Some(snapshot.clone());
-    state.emit(trigger, snapshot);
+    state.emit(trigger, Some(snapshot));
 }
 
 fn retry_artwork(state: &mut WorkerState, active: &ActiveSession) {
     let Some(mut snap) = state.last_snapshot.clone() else {
         return;
     };
-    let fetched = active
+    let props = match active
         .session
         .TryGetMediaPropertiesAsync()
         .and_then(|op| op.join())
+    {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let live_title = cap_text(&props.Title().map(|s| s.to_string()).unwrap_or_default());
+    if !live_title.is_empty() && live_title != snap.title {
+        return;
+    }
+
+    let prev_hash = snap.artwork.as_ref().map(|a| a.hash);
+    let fetched = props
+        .Thumbnail()
         .ok()
-        .and_then(|p| p.Thumbnail().ok())
         .and_then(|thumb| decode_thumbnail(state.wic.as_ref(), &thumb));
 
-    if let Some(art) = fetched {
+    if let Some(art) = fetched
+        && Some(art.hash) != prev_hash
+    {
         snap.artwork = Some(art);
         state.last_snapshot = Some(snap.clone());
+        state.artwork_suspect = false;
         state.pending_artwork_retry = None;
         state.artwork_retries_left = 0;
-        state.emit(TriggerKind::ArtworkOnly, snap);
+        state.emit(TriggerKind::ArtworkOnly, Some(snap));
     } else if state.artwork_retries_left > 1 {
         state.artwork_retries_left -= 1;
-        state.pending_artwork_retry = Some(Instant::now() + Duration::from_millis(320));
+        state.pending_artwork_retry = Some(Instant::now() + Duration::from_millis(360));
+    } else {
+        state.artwork_suspect = false;
+        state.artwork_retries_left = 0;
     }
 }
 
@@ -779,7 +927,15 @@ pub fn is_same_track_restart(prev_pos_secs: f64, new_pos_secs: f64, is_playing: 
     is_playing && prev_pos_secs >= 4.0 && new_pos_secs <= 1.8
 }
 
-/// Formats remaining time cleanly with a minus prefix (`-2:14`, `-1:04:08`).
+fn cap_text(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_SMTC_TEXT_CHARS)
+        .collect()
+}
+
+/// Normalizes multi-artist and featured-artist strings from SMTC `Artist`, `AlbumArtist`, and `Subtitle`.
 pub fn normalize_artists(artist: &str, album_artist: &str, subtitle: &str) -> String {
     fn clean_list(raw: &str) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -825,6 +981,7 @@ pub fn normalize_artists(artist: &str, album_artist: &str, subtitle: &str) -> St
     base
 }
 
+/// Formats remaining time cleanly with a minus prefix (`-2:14`, `-1:04:08`).
 pub fn format_time_remaining(remaining_secs: f64) -> String {
     let total = remaining_secs.ceil().max(0.0) as u64;
     let hours = total / 3600;
@@ -856,14 +1013,15 @@ fn decode_thumbnail(
 ) -> Option<DecodedArtwork> {
     let wic = wic?;
     let stream = thumb.OpenReadAsync().ok()?.join().ok()?;
-    let size = stream.Size().ok()? as usize;
-    if size == 0 || size > 12 * 1024 * 1024 {
+    let size_u64 = stream.Size().ok()?;
+    if size_u64 == 0 || size_u64 > MAX_THUMB_BYTES {
         return None;
     }
+    let size = size_u64 as usize;
 
     let reader = DataReader::CreateDataReader(&stream).ok()?;
     let loaded = reader.LoadAsync(size as u32).ok()?.join().ok()? as usize;
-    if loaded == 0 {
+    if loaded == 0 || loaded > MAX_THUMB_BYTES as usize {
         return None;
     }
 
@@ -879,12 +1037,26 @@ fn decode_thumbnail(
         let decoder = wic
             .CreateDecoderFromStream(&wic_stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
+        // Restrict WIC codecs to standard safe album-art container formats.
+        let container = decoder.GetContainerFormat().ok()?;
+        if container != GUID_ContainerFormatPng
+            && container != GUID_ContainerFormatJpeg
+            && container != GUID_ContainerFormatBmp
+            && container != GUID_ContainerFormatWebp
+        {
+            return None;
+        }
         let frame = decoder.GetFrame(0).ok()?;
 
         let mut src_w = 0u32;
         let mut src_h = 0u32;
         frame.GetSize(&mut src_w, &mut src_h).ok()?;
-        if src_w == 0 || src_h == 0 {
+        if src_w == 0
+            || src_h == 0
+            || src_w > MAX_THUMB_DIM
+            || src_h > MAX_THUMB_DIM
+            || (src_w as u64).saturating_mul(src_h as u64) > MAX_THUMB_PIXELS
+        {
             return None;
         }
 

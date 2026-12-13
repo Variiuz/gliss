@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
@@ -42,6 +42,343 @@ pub enum ControlButton {
     Next,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayHit {
+    Prev,
+    PlayPause,
+    Next,
+    OpenTrack,
+    ProgressBar,
+}
+
+impl OverlayHit {
+    pub fn as_control_button(self) -> Option<ControlButton> {
+        match self {
+            Self::Prev => Some(ControlButton::Prev),
+            Self::PlayPause => Some(ControlButton::PlayPause),
+            Self::Next => Some(ControlButton::Next),
+            Self::OpenTrack | Self::ProgressBar => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TimelineRender {
+    pub progress: f32,
+    pub glide_glow: f32,
+    pub hovered: bool,
+}
+
+/// Smoothly animates progress bar jumps (track skip, restart to 0:00, wheel/click seek)
+/// with a cubic ease-out glide and subtle leading-edge pulse.
+#[derive(Debug, Clone)]
+pub struct TimelineAnim {
+    display: f32,
+    glide_from: f32,
+    glide_started: Option<Instant>,
+    glide_duration: Duration,
+    initialized: bool,
+}
+
+impl Default for TimelineAnim {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimelineAnim {
+    pub fn new() -> Self {
+        Self {
+            display: 0.0,
+            glide_from: 0.0,
+            glide_started: None,
+            glide_duration: Duration::from_millis(320),
+            initialized: false,
+        }
+    }
+
+    pub fn snap(&mut self, target: f32) {
+        let clamped = target.clamp(0.0, 1.0);
+        self.display = clamped;
+        self.glide_from = clamped;
+        self.glide_started = None;
+        self.initialized = true;
+    }
+
+    pub fn start_glide(&mut self, target: f32, animations: bool, now: Instant) {
+        let target = target.clamp(0.0, 1.0);
+        if !animations || !self.initialized {
+            self.snap(target);
+            return;
+        }
+        let dist = (target - self.display).abs();
+        if dist < 0.006 {
+            self.snap(target);
+            return;
+        }
+        self.glide_from = self.display;
+        self.glide_started = Some(now);
+        // Scale glide time naturally with travel distance: 260ms short seek -> ~500ms full rewind.
+        let ms = (260.0 + dist * 240.0).round() as u64;
+        self.glide_duration = Duration::from_millis(ms);
+    }
+
+    pub fn is_gliding(&self) -> bool {
+        self.glide_started.is_some()
+    }
+
+    pub fn sample(&mut self, target: f32, animations: bool, now: Instant) -> (f32, f32) {
+        let target = target.clamp(0.0, 1.0);
+        if !animations || !self.initialized {
+            self.snap(target);
+            return (target, 0.0);
+        }
+
+        if let Some(started) = self.glide_started {
+            let dur = self.glide_duration.as_secs_f32().max(0.001);
+            let t = (now.saturating_duration_since(started).as_secs_f32() / dur).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let pos = (self.glide_from + (target - self.glide_from) * ease).clamp(0.0, 1.0);
+            self.display = pos;
+            if t >= 1.0 {
+                self.glide_started = None;
+                self.display = target;
+                return (target, 0.0);
+            }
+            let glow = (1.0 - t) * (1.0 - t);
+            return (pos, glow);
+        }
+
+        let delta = target - self.display;
+        if delta.abs() > 0.024 {
+            self.start_glide(target, true, now);
+            return (self.display, 1.0);
+        }
+
+        if delta.abs() < 0.0005 {
+            self.display = target;
+        } else {
+            self.display = (self.display + delta * 0.35).clamp(0.0, 1.0);
+        }
+        (self.display, 0.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayHitRects {
+    pub buttons: ButtonRects,
+    pub art_rect: D2D_RECT_F,
+    pub text_rect: D2D_RECT_F,
+    pub progress_hit_rect: D2D_RECT_F,
+    pub progress_bar_x: (f32, f32),
+}
+
+impl OverlayHitRects {
+    pub fn for_layout(
+        m: LayoutMetrics,
+        theme: &Theme,
+        interactive: bool,
+        show_time_remaining: bool,
+    ) -> Self {
+        let buttons = ButtonRects::for_metrics(m, theme.layout);
+        match theme.layout {
+            FlyinLayout::Standard => {
+                let art_sz = theme.art_size.min(m.pill_h_dp - 16.0);
+                let art_y = (m.pill_h_dp - art_sz) * 0.5;
+                let art_rect = D2D_RECT_F {
+                    left: 10.0,
+                    top: art_y,
+                    right: 10.0 + art_sz,
+                    bottom: art_y + art_sz,
+                };
+                let text_left = art_rect.right + 12.0;
+                let text_right = if interactive {
+                    buttons.prev.left - 10.0
+                } else {
+                    m.pill_w_dp - 42.0
+                };
+                let bar_y = m.pill_h_dp - 15.0;
+                let bar_left = text_left;
+                let bar_right = if show_time_remaining {
+                    (text_right - 36.0 - 6.0).max(bar_left + 30.0)
+                } else {
+                    text_right
+                };
+                Self {
+                    buttons,
+                    art_rect,
+                    text_rect: D2D_RECT_F {
+                        left: text_left,
+                        top: 6.0,
+                        right: text_right,
+                        bottom: (bar_y - 9.0).max(26.0),
+                    },
+                    progress_hit_rect: D2D_RECT_F {
+                        left: bar_left - 4.0,
+                        top: bar_y - 9.0,
+                        right: bar_right + 4.0,
+                        bottom: m.pill_h_dp,
+                    },
+                    progress_bar_x: (bar_left, bar_right),
+                }
+            }
+            FlyinLayout::Notch => {
+                let art_sz = theme.art_size.min(m.pill_h_dp - 14.0);
+                let art_y = (m.pill_h_dp - art_sz) * 0.5 - 1.0;
+                let art_rect = D2D_RECT_F {
+                    left: 14.0,
+                    top: art_y,
+                    right: 14.0 + art_sz,
+                    bottom: art_y + art_sz,
+                };
+                let text_left = art_rect.right + 11.0;
+                let text_right = if interactive {
+                    buttons.prev.left - 8.0
+                } else {
+                    m.pill_w_dp - 42.0
+                };
+                let bar_y = m.pill_h_dp - 11.5;
+                let bar_left = text_left;
+                let bar_right = if show_time_remaining {
+                    (text_right - 36.0 - 6.0).max(bar_left + 30.0)
+                } else {
+                    text_right
+                };
+                Self {
+                    buttons,
+                    art_rect,
+                    text_rect: D2D_RECT_F {
+                        left: text_left,
+                        top: 4.0,
+                        right: text_right,
+                        bottom: (bar_y - 8.0).max(24.0),
+                    },
+                    progress_hit_rect: D2D_RECT_F {
+                        left: bar_left - 4.0,
+                        top: bar_y - 8.0,
+                        right: bar_right + 4.0,
+                        bottom: m.pill_h_dp,
+                    },
+                    progress_bar_x: (bar_left, bar_right),
+                }
+            }
+            FlyinLayout::CompactBar => {
+                let art_sz = theme.art_size.min(m.pill_h_dp - 12.0);
+                let art_y = (m.pill_h_dp - art_sz) * 0.5;
+                let art_rect = D2D_RECT_F {
+                    left: 8.0,
+                    top: art_y,
+                    right: 8.0 + art_sz,
+                    bottom: art_y + art_sz,
+                };
+                let text_left = art_rect.right + 10.0;
+                let right_slot_left = if interactive {
+                    buttons.prev.left - 8.0
+                } else {
+                    m.pill_w_dp - 36.0
+                };
+                let right_badge_w = if show_time_remaining { 38.0 } else { 0.0 };
+                let text_right = (right_slot_left - right_badge_w - 4.0).max(text_left + 40.0);
+                let inset = (theme.corner_radius * 0.92).min(24.0);
+                let bar_left = inset;
+                let bar_right = m.pill_w_dp - inset;
+                Self {
+                    buttons,
+                    art_rect,
+                    text_rect: D2D_RECT_F {
+                        left: text_left,
+                        top: 2.0,
+                        right: text_right,
+                        bottom: m.pill_h_dp - 11.0,
+                    },
+                    progress_hit_rect: D2D_RECT_F {
+                        left: bar_left,
+                        top: m.pill_h_dp - 11.0,
+                        right: bar_right,
+                        bottom: m.pill_h_dp,
+                    },
+                    progress_bar_x: (bar_left, bar_right),
+                }
+            }
+            FlyinLayout::AlbumCard => {
+                let art_sz = theme.art_size.min(m.pill_h_dp - 20.0);
+                let art_y = (m.pill_h_dp - art_sz) * 0.5;
+                let art_rect = D2D_RECT_F {
+                    left: 12.0,
+                    top: art_y,
+                    right: 12.0 + art_sz,
+                    bottom: art_y + art_sz,
+                };
+                let text_left = art_rect.right + 14.0;
+                let text_right = if interactive {
+                    buttons.prev.left - 10.0
+                } else {
+                    m.pill_w_dp - 50.0
+                };
+                let full_right = m.pill_w_dp - 16.0;
+                let bar_y = m.pill_h_dp - 18.0;
+                let elapsed_w = if show_time_remaining { 32.0 } else { 0.0 };
+                let rem_w = if show_time_remaining { 36.0 } else { 0.0 };
+                let bar_left = if elapsed_w > 0.0 {
+                    text_left + elapsed_w + 5.0
+                } else {
+                    text_left
+                };
+                let bar_right = if rem_w > 0.0 {
+                    (full_right - rem_w - 6.0).max(bar_left + 30.0)
+                } else {
+                    full_right
+                };
+                Self {
+                    buttons,
+                    art_rect,
+                    text_rect: D2D_RECT_F {
+                        left: text_left,
+                        top: 10.0,
+                        right: text_right,
+                        bottom: (bar_y - 11.0).max(48.0),
+                    },
+                    progress_hit_rect: D2D_RECT_F {
+                        left: bar_left - 4.0,
+                        top: bar_y - 10.0,
+                        right: bar_right + 4.0,
+                        bottom: m.pill_h_dp,
+                    },
+                    progress_bar_x: (bar_left, bar_right),
+                }
+            }
+        }
+    }
+
+    pub fn hit_test(
+        &self,
+        x_dp: f32,
+        y_dp: f32,
+        has_timeline: bool,
+        has_volume_override: bool,
+    ) -> Option<OverlayHit> {
+        if let Some(btn) = self.buttons.hit_test(x_dp, y_dp) {
+            return Some(match btn {
+                ControlButton::Prev => OverlayHit::Prev,
+                ControlButton::PlayPause => OverlayHit::PlayPause,
+                ControlButton::Next => OverlayHit::Next,
+            });
+        }
+        if has_timeline && !has_volume_override && contains(self.progress_hit_rect, x_dp, y_dp) {
+            return Some(OverlayHit::ProgressBar);
+        }
+        if contains(self.art_rect, x_dp, y_dp) || contains(self.text_rect, x_dp, y_dp) {
+            return Some(OverlayHit::OpenTrack);
+        }
+        None
+    }
+
+    pub fn progress_fraction_at(&self, x_dp: f32) -> f32 {
+        let span = (self.progress_bar_x.1 - self.progress_bar_x.0).max(1.0);
+        ((x_dp - self.progress_bar_x.0) / span).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ButtonRects {
     pub prev: D2D_RECT_F,
@@ -50,11 +387,16 @@ pub struct ButtonRects {
 }
 
 impl ButtonRects {
-    pub fn for_metrics(m: LayoutMetrics) -> Self {
+    pub fn for_metrics(m: LayoutMetrics, layout: FlyinLayout) -> Self {
         let btn_size = if m.pill_h_dp < 50.0 { 22.0f32 } else { 26.0f32 };
         let gap = 3.0f32;
         let right_margin = 12.0f32;
-        let cy = m.pill_h_dp * 0.5;
+        let shift_y = if layout == FlyinLayout::AlbumCard {
+            -11.0
+        } else {
+            0.0
+        };
+        let cy = m.pill_h_dp * 0.5 + shift_y;
         let top = cy - btn_size * 0.5;
         let next_left = m.pill_w_dp - right_margin - btn_size;
         let play_left = next_left - gap - btn_size;
@@ -227,12 +569,16 @@ impl PillRenderer {
         volume: Option<VolumeSnapshot>,
         show_time_remaining: bool,
         interactive: bool,
-        hovered_btn: Option<ControlButton>,
-        pressed_btn: Option<ControlButton>,
+        hovered_hit: Option<OverlayHit>,
+        pressed_hit: Option<OverlayHit>,
+        timeline_render: TimelineRender,
         anim_secs: f32,
         stay_secs: f32,
         now: Instant,
     ) -> Result<()> {
+        let hovered_btn = hovered_hit.and_then(OverlayHit::as_control_button);
+        let pressed_btn = pressed_hit.and_then(OverlayHit::as_control_button);
+        let track_hovered = interactive && hovered_hit == Some(OverlayHit::OpenTrack);
         let album_accent = track
             .artwork
             .as_ref()
@@ -289,8 +635,10 @@ impl PillRenderer {
                     volume,
                     show_time_remaining,
                     interactive,
+                    track_hovered,
                     hovered_btn,
                     pressed_btn,
+                    timeline_render,
                     anim_secs,
                     stay_secs,
                     now,
@@ -304,8 +652,10 @@ impl PillRenderer {
                     volume,
                     show_time_remaining,
                     interactive,
+                    track_hovered,
                     hovered_btn,
                     pressed_btn,
+                    timeline_render,
                     anim_secs,
                     stay_secs,
                     now,
@@ -319,8 +669,10 @@ impl PillRenderer {
                     volume,
                     show_time_remaining,
                     interactive,
+                    track_hovered,
                     hovered_btn,
                     pressed_btn,
+                    timeline_render,
                     anim_secs,
                     stay_secs,
                     now,
@@ -334,8 +686,10 @@ impl PillRenderer {
                     volume,
                     show_time_remaining,
                     interactive,
+                    track_hovered,
                     hovered_btn,
                     pressed_btn,
+                    timeline_render,
                     anim_secs,
                     stay_secs,
                     now,
@@ -497,7 +851,7 @@ impl PillRenderer {
 
             let text_brush = dc.CreateSolidColorBrush(
                 &if volume.muted {
-                    D2D1_COLOR_F { r: 1.0, g: 0.56, b: 0.60, a: 0.96 }
+                    muted_text_color(theme)
                 } else {
                     theme.primary_color(0.95)
                 },
@@ -742,26 +1096,19 @@ impl PillRenderer {
                 )?
             };
 
-            let layer_params = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: D2D_RECT_F {
+            let _layer = LayerGuard::push(
+                dc,
+                D2D_RECT_F {
                     left: 0.0,
                     top: 0.0,
                     right: m.pill_w_dp,
                     bottom: m.pill_h_dp,
                 },
-                geometricMask: std::mem::ManuallyDrop::new(None),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                opacityBrush: std::mem::ManuallyDrop::new(Some(mask_brush.into())),
-                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-            };
+                mask_brush.into(),
+            );
             unsafe {
-                dc.PushLayer(&layer_params, None);
                 dc.FillRoundedRectangle(&full_rr, &flow_brush);
-                dc.PopLayer();
             }
-            std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
         } else if theme.album_aura_opacity > 0.01 {
             let aura_stops = [
                 D2D1_GRADIENT_STOP {
@@ -819,8 +1166,10 @@ impl PillRenderer {
         volume: Option<VolumeSnapshot>,
         show_time_remaining: bool,
         interactive: bool,
+        track_hovered: bool,
         hovered_btn: Option<ControlButton>,
         pressed_btn: Option<ControlButton>,
+        timeline_render: TimelineRender,
         anim_secs: f32,
         stay_secs: f32,
         now: Instant,
@@ -834,11 +1183,19 @@ impl PillRenderer {
             bottom: art_y + art_sz,
         };
         let art_r = theme.art_radius.min(art_sz * 0.5);
-        self.draw_album_art(dc, art_rect, track.artwork.as_ref(), accent, art_r, m.scale)?;
+        self.draw_album_art(
+            dc,
+            art_rect,
+            track.artwork.as_ref(),
+            accent,
+            art_r,
+            m.scale,
+            track_hovered,
+        )?;
 
         let text_left = art_rect.right + 12.0;
         let text_right = if interactive {
-            ButtonRects::for_metrics(m).prev.left - 10.0
+            ButtonRects::for_metrics(m, theme.layout).prev.left - 10.0
         } else {
             m.pill_w_dp - 42.0
         };
@@ -912,6 +1269,7 @@ impl PillRenderer {
                 accent,
                 false,
                 show_time_remaining,
+                timeline_render,
                 now,
             )?;
         }
@@ -920,7 +1278,7 @@ impl PillRenderer {
         if interactive {
             self.draw_interactive_controls(
                 dc,
-                ButtonRects::for_metrics(m),
+                ButtonRects::for_metrics(m, theme.layout),
                 track.is_playing,
                 theme,
                 hovered_btn,
@@ -953,8 +1311,10 @@ impl PillRenderer {
         volume: Option<VolumeSnapshot>,
         show_time_remaining: bool,
         interactive: bool,
+        track_hovered: bool,
         hovered_btn: Option<ControlButton>,
         pressed_btn: Option<ControlButton>,
+        timeline_render: TimelineRender,
         anim_secs: f32,
         stay_secs: f32,
         now: Instant,
@@ -968,11 +1328,19 @@ impl PillRenderer {
             bottom: art_y + art_sz,
         };
         let art_r = theme.art_radius.min(art_sz * 0.5);
-        self.draw_album_art(dc, art_rect, track.artwork.as_ref(), accent, art_r, m.scale)?;
+        self.draw_album_art(
+            dc,
+            art_rect,
+            track.artwork.as_ref(),
+            accent,
+            art_r,
+            m.scale,
+            track_hovered,
+        )?;
 
         let text_left = art_rect.right + 11.0;
         let text_right = if interactive {
-            ButtonRects::for_metrics(m).prev.left - 8.0
+            ButtonRects::for_metrics(m, theme.layout).prev.left - 8.0
         } else {
             m.pill_w_dp - 42.0
         };
@@ -1042,6 +1410,7 @@ impl PillRenderer {
                 accent,
                 false,
                 show_time_remaining,
+                timeline_render,
                 now,
             )?;
         }
@@ -1050,7 +1419,7 @@ impl PillRenderer {
         if interactive {
             self.draw_interactive_controls(
                 dc,
-                ButtonRects::for_metrics(m),
+                ButtonRects::for_metrics(m, theme.layout),
                 track.is_playing,
                 theme,
                 hovered_btn,
@@ -1083,8 +1452,10 @@ impl PillRenderer {
         volume: Option<VolumeSnapshot>,
         show_time_remaining: bool,
         interactive: bool,
+        track_hovered: bool,
         hovered_btn: Option<ControlButton>,
         pressed_btn: Option<ControlButton>,
+        timeline_render: TimelineRender,
         anim_secs: f32,
         stay_secs: f32,
         now: Instant,
@@ -1098,12 +1469,20 @@ impl PillRenderer {
             bottom: art_y + art_sz,
         };
         let art_r = theme.art_radius.min(art_sz * 0.5);
-        self.draw_album_art(dc, art_rect, track.artwork.as_ref(), accent, art_r, m.scale)?;
+        self.draw_album_art(
+            dc,
+            art_rect,
+            track.artwork.as_ref(),
+            accent,
+            art_r,
+            m.scale,
+            track_hovered,
+        )?;
 
         let text_left = art_rect.right + 10.0;
         let has_tl = track.timeline.has_duration();
         let right_slot_left = if interactive {
-            ButtonRects::for_metrics(m).prev.left - 8.0
+            ButtonRects::for_metrics(m, theme.layout).prev.left - 8.0
         } else {
             m.pill_w_dp - 36.0
         };
@@ -1152,7 +1531,7 @@ impl PillRenderer {
                 };
                 let tb = dc.CreateSolidColorBrush(
                     &if vol.muted {
-                        D2D1_COLOR_F { r: 1.0, g: 0.56, b: 0.60, a: 0.96 }
+                        muted_text_color(theme)
                     } else {
                         theme.primary_color(0.94)
                     },
@@ -1187,7 +1566,12 @@ impl PillRenderer {
                 self.draw_volume_bar(dc, bl, br, by, bh, vol, theme, vol_accent, false)?;
             } else {
                 if has_tl && show_time_remaining {
-                    let rem = format_time_remaining(track.timeline.remaining_secs(now));
+                    let display_rem = if timeline_render.glide_glow > 0.02 {
+                        track.timeline.duration_secs() * (1.0 - timeline_render.progress as f64)
+                    } else {
+                        track.timeline.remaining_secs(now)
+                    };
+                    let rem = format_time_remaining(display_rem);
                     let time_brush = dc.CreateSolidColorBrush(&theme.secondary_color(0.92), None)?;
                     self.draw_trimmed_text(
                         dc,
@@ -1210,9 +1594,16 @@ impl PillRenderer {
                     let inset = (theme.corner_radius * 0.92).min(24.0);
                     let bl = inset;
                     let br = m.pill_w_dp - inset;
-                    let by = m.pill_h_dp - 2.6;
-                    let bh = 1.8f32;
-                    let bg = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }, None)?;
+                    let bh = if timeline_render.hovered { 3.0f32 } else { 1.8f32 };
+                    let by = m.pill_h_dp - if timeline_render.hovered { 3.2 } else { 2.6 };
+                    let bg = dc.CreateSolidColorBrush(
+                        &if theme.is_light {
+                            D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.14 }
+                        } else {
+                            D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }
+                        },
+                        None,
+                    )?;
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
@@ -1226,14 +1617,23 @@ impl PillRenderer {
                         },
                         &bg,
                     );
-                    let fw = (br - bl) * track.timeline.progress(now);
-                    if fw > 1.0 {
+                    let fw = (br - bl) * timeline_render.progress.clamp(0.0, 1.0);
+                    if fw > 0.8 {
                         let fg = dc.CreateSolidColorBrush(
-                            &D2D1_COLOR_F {
-                                r: accent.r * 0.65 + 0.35,
-                                g: accent.g * 0.65 + 0.35,
-                                b: accent.b * 0.65 + 0.35,
-                                a: if track.is_playing { 0.94 } else { 0.45 },
+                            &if theme.is_light {
+                                D2D1_COLOR_F {
+                                    r: accent.r * 0.72,
+                                    g: accent.g * 0.72,
+                                    b: accent.b * 0.72,
+                                    a: if track.is_playing { 0.92 } else { 0.45 },
+                                }
+                            } else {
+                                D2D1_COLOR_F {
+                                    r: accent.r * 0.65 + 0.35,
+                                    g: accent.g * 0.65 + 0.35,
+                                    b: accent.b * 0.65 + 0.35,
+                                    a: if track.is_playing { 0.94 } else { 0.45 },
+                                }
                             },
                             None,
                         )?;
@@ -1251,6 +1651,27 @@ impl PillRenderer {
                             &fg,
                         );
                     }
+                    if timeline_render.hovered || timeline_render.glide_glow > 0.02 {
+                        let head_x = (bl + fw).clamp(bl + 2.0, br - 2.0);
+                        let glow = timeline_render.glide_glow;
+                        let halo = dc.CreateSolidColorBrush(
+                            &D2D1_COLOR_F {
+                                r: accent.r * 0.45 + 0.55,
+                                g: accent.g * 0.45 + 0.55,
+                                b: accent.b * 0.45 + 0.55,
+                                a: (0.28 + glow * 0.42).min(0.75),
+                            },
+                            None,
+                        )?;
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2::new(head_x, by),
+                                radiusX: 3.4 + glow * 3.0,
+                                radiusY: 3.4 + glow * 3.0,
+                            },
+                            &halo,
+                        );
+                    }
                 }
             }
         }
@@ -1259,7 +1680,7 @@ impl PillRenderer {
         if interactive {
             self.draw_interactive_controls(
                 dc,
-                ButtonRects::for_metrics(m),
+                ButtonRects::for_metrics(m, theme.layout),
                 track.is_playing,
                 theme,
                 hovered_btn,
@@ -1292,8 +1713,10 @@ impl PillRenderer {
         volume: Option<VolumeSnapshot>,
         show_time_remaining: bool,
         interactive: bool,
+        track_hovered: bool,
         hovered_btn: Option<ControlButton>,
         pressed_btn: Option<ControlButton>,
+        timeline_render: TimelineRender,
         anim_secs: f32,
         stay_secs: f32,
         now: Instant,
@@ -1307,11 +1730,19 @@ impl PillRenderer {
             bottom: art_y + art_sz,
         };
         let art_r = theme.art_radius.min(art_sz * 0.5);
-        self.draw_album_art(dc, art_rect, track.artwork.as_ref(), accent, art_r, m.scale)?;
+        self.draw_album_art(
+            dc,
+            art_rect,
+            track.artwork.as_ref(),
+            accent,
+            art_r,
+            m.scale,
+            track_hovered,
+        )?;
 
         let text_left = art_rect.right + 14.0;
         let text_right = if interactive {
-            ButtonRects::for_metrics(m).prev.left - 10.0
+            ButtonRects::for_metrics(m, theme.layout).prev.left - 10.0
         } else {
             m.pill_w_dp - 50.0
         };
@@ -1396,21 +1827,16 @@ impl PillRenderer {
                 accent,
                 true, // show BOTH elapsed & remaining timestamps!
                 show_time_remaining,
+                timeline_render,
                 now,
             )?;
         }
 
         let muted = volume.map(|v| v.muted).unwrap_or(false);
         if interactive {
-            let mut btns = ButtonRects::for_metrics(m);
-            let shift_y = -11.0;
-            for r in [&mut btns.prev, &mut btns.play_pause, &mut btns.next] {
-                r.top += shift_y;
-                r.bottom += shift_y;
-            }
             self.draw_interactive_controls(
                 dc,
-                btns,
+                ButtonRects::for_metrics(m, theme.layout),
                 track.is_playing,
                 theme,
                 hovered_btn,
@@ -1466,7 +1892,7 @@ impl PillRenderer {
         unsafe {
             let tb = dc.CreateSolidColorBrush(
                 &if volume.muted {
-                    D2D1_COLOR_F { r: 1.0, g: 0.56, b: 0.60, a: 0.96 }
+                    muted_text_color(theme)
                 } else {
                     theme.primary_color(0.95)
                 },
@@ -1503,11 +1929,7 @@ impl PillRenderer {
         accent: AccentColor,
         draw_head_glow: bool,
     ) -> Result<()> {
-        let level = if volume.muted {
-            volume.level.clamp(0.0, 1.0)
-        } else {
-            volume.level.clamp(0.0, 1.0)
-        };
+        let level = volume.level.clamp(0.0, 1.0);
         unsafe {
             let track_bg = dc.CreateSolidColorBrush(
                 &if theme.is_light {
@@ -1616,7 +2038,14 @@ impl PillRenderer {
                         },
                         &halo,
                     );
-                    let tip = dc.CreateSolidColorBrush(&theme.primary_color(0.98), None)?;
+                    let tip = dc.CreateSolidColorBrush(
+                        &if theme.is_light {
+                            D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.98 }
+                        } else {
+                            theme.primary_color(0.98)
+                        },
+                        None,
+                    )?;
                     dc.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: Vector2::new(head_x, bar_y),
@@ -1736,17 +2165,34 @@ impl PillRenderer {
         left: f32,
         right: f32,
         bar_y: f32,
-        bar_h: f32,
+        base_bar_h: f32,
         track: &TrackSnapshot,
         theme: &Theme,
         accent: AccentColor,
         show_elapsed: bool,
         show_remaining: bool,
+        tl_render: TimelineRender,
         now: Instant,
     ) -> Result<()> {
-        let progress = track.timeline.progress(now);
-        let rem_str = format_time_remaining(track.timeline.remaining_secs(now));
-        let el_str = format_time_elapsed(track.timeline.current_position(now));
+        let progress = tl_render.progress.clamp(0.0, 1.0);
+        let glow = tl_render.glide_glow.clamp(0.0, 1.0);
+        let bar_h = if tl_render.hovered {
+            base_bar_h + 1.4
+        } else {
+            base_bar_h
+        };
+        let (el_secs, rem_secs) = if glow > 0.02 && track.timeline.has_duration() {
+            let dur = track.timeline.duration_secs();
+            let pos = dur * progress as f64;
+            (pos, (dur - pos).max(0.0))
+        } else {
+            (
+                track.timeline.current_position(now),
+                track.timeline.remaining_secs(now),
+            )
+        };
+        let rem_str = format_time_remaining(rem_secs);
+        let el_str = format_time_elapsed(el_secs);
 
         let elapsed_w = if show_elapsed && show_remaining {
             if el_str.len() > 4 { 38.0 } else { 30.0 }
@@ -1791,9 +2237,19 @@ impl PillRenderer {
 
             let track_bg = dc.CreateSolidColorBrush(
                 &if theme.is_light {
-                    D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.14 }
+                    D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: if tl_render.hovered { 0.22 } else { 0.14 },
+                    }
                 } else {
-                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.18 }
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: if tl_render.hovered { 0.26 } else { 0.18 },
+                    }
                 },
                 None,
             )?;
@@ -1817,7 +2273,7 @@ impl PillRenderer {
                 0.0
             });
             if fill_w > 0.0 {
-                let fill_stops = if track.is_playing {
+                let fill_stops = if track.is_playing || glow > 0.05 {
                     let start_c = if theme.is_light {
                         D2D1_COLOR_F {
                             r: accent.r * 0.75,
@@ -1838,10 +2294,10 @@ impl PillRenderer {
                         D2D1_GRADIENT_STOP {
                             position: 1.0,
                             color: D2D1_COLOR_F {
-                                r: accent.r,
-                                g: accent.g,
-                                b: accent.b,
-                                a: 0.96,
+                                r: (accent.r + glow * 0.20).min(1.0),
+                                g: (accent.g + glow * 0.20).min(1.0),
+                                b: (accent.b + glow * 0.20).min(1.0),
+                                a: 0.98,
                             },
                         },
                     ]
@@ -1881,39 +2337,64 @@ impl PillRenderer {
                     },
                     &fill_brush,
                 );
+            }
 
-                if theme.progress_dot {
-                    let head_x = (bar_left + fill_w).clamp(bar_left + 2.0, bar_right - 2.0);
-                    let halo = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: accent.r * 0.5 + 0.5,
-                            g: accent.g * 0.5 + 0.5,
-                            b: accent.b * 0.5 + 0.5,
-                            a: if track.is_playing { 0.30 } else { 0.14 },
-                        },
-                        None,
-                    )?;
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2::new(head_x, bar_y),
-                            radiusX: 4.5,
-                            radiusY: 4.5,
-                        },
-                        &halo,
-                    );
-                    let dot = dc.CreateSolidColorBrush(
-                        &theme.primary_color(if track.is_playing { 0.96 } else { 0.62 }),
-                        None,
-                    )?;
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2::new(head_x, bar_y),
-                            radiusX: 2.3,
-                            radiusY: 2.3,
-                        },
-                        &dot,
-                    );
-                }
+            if theme.progress_dot || tl_render.hovered || glow > 0.02 {
+                let head_x = (bar_left + fill_w).clamp(bar_left + 2.0, bar_right - 2.0);
+                let halo_r = if tl_render.hovered { 6.2 } else { 4.5 } + glow * 3.8;
+                let halo_a = (if track.is_playing || tl_render.hovered {
+                    0.32
+                } else {
+                    0.16
+                } + glow * 0.40)
+                    .min(0.76);
+                let halo = dc.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: accent.r * 0.5 + 0.5,
+                        g: accent.g * 0.5 + 0.5,
+                        b: accent.b * 0.5 + 0.5,
+                        a: halo_a,
+                    },
+                    None,
+                )?;
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(head_x, bar_y),
+                        radiusX: halo_r,
+                        radiusY: halo_r,
+                    },
+                    &halo,
+                );
+                let dot_r = if tl_render.hovered { 3.3 } else { 2.3 } + glow * 0.9;
+                let dot = dc.CreateSolidColorBrush(
+                    &if theme.is_light {
+                        D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: if track.is_playing || tl_render.hovered || glow > 0.02 {
+                                0.99
+                            } else {
+                                0.72
+                            },
+                        }
+                    } else {
+                        theme.primary_color(if track.is_playing || tl_render.hovered || glow > 0.02 {
+                            0.98
+                        } else {
+                            0.62
+                        })
+                    },
+                    None,
+                )?;
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(head_x, bar_y),
+                        radiusX: dot_r,
+                        radiusY: dot_r,
+                    },
+                    &dot,
+                );
             }
 
             if rem_w > 0.0 {
@@ -1989,6 +2470,7 @@ impl PillRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_album_art(
         &mut self,
         dc: &ID2D1DeviceContext,
@@ -1997,6 +2479,7 @@ impl PillRenderer {
         accent: AccentColor,
         radius: f32,
         scale: f32,
+        hovered: bool,
     ) -> Result<()> {
         let rr = D2D1_ROUNDED_RECT {
             rect,
@@ -2091,7 +2574,16 @@ impl PillRenderer {
 
             let px = 1.0 / scale;
             let border = dc.CreateSolidColorBrush(
-                &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.18 },
+                &if hovered {
+                    D2D1_COLOR_F {
+                        r: accent.r * 0.5 + 0.5,
+                        g: accent.g * 0.5 + 0.5,
+                        b: accent.b * 0.5 + 0.5,
+                        a: 0.78,
+                    }
+                } else {
+                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.18 }
+                },
                 None,
             )?;
             dc.DrawRoundedRectangle(
@@ -2106,7 +2598,7 @@ impl PillRenderer {
                     radiusY: (radius - px * 0.5).max(0.0),
                 },
                 &border,
-                px,
+                if hovered { (px * 1.6).max(1.25) } else { px },
                 None,
             );
         }
@@ -2154,13 +2646,33 @@ impl PillRenderer {
             let text_w = metrics.widthIncludingTrailingWhitespace.max(metrics.width);
 
             if text_w <= box_w + 1.5 {
-                return self.draw_trimmed_text(dc, text, fmt, rect, brush, false, shadow_alpha);
+                // Reuse the already-built layout directly instead of re-encoding UTF-16 & creating a second layout.
+                if shadow_alpha > 0.02 {
+                    let sh = dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: shadow_alpha },
+                        None,
+                    )?;
+                    dc.DrawTextLayout(
+                        Vector2::new(rect.left, rect.top + 1.0),
+                        &full_layout,
+                        &sh,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+                dc.DrawTextLayout(
+                    Vector2::new(rect.left, rect.top),
+                    &full_layout,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+                return Ok(());
             }
 
             let (scroll_x, max_scroll) = marquee_scroll_offset(text_w, box_w, anim_secs, stay_secs);
             let fade_frac = (11.0 / box_w).clamp(0.03, 0.16);
-            let left_fade = if scroll_x > 1.0 { 0.0 } else { 1.0 };
-            let right_fade = if scroll_x < max_scroll - 1.0 { 0.0 } else { 1.0 };
+            // Smoothly ramp edge fade opacity over 0..10 DIPs to avoid any visual pop.
+            let left_fade = (1.0 - scroll_x / 10.0).clamp(0.0, 1.0);
+            let right_fade = (1.0 - (max_scroll - scroll_x) / 10.0).clamp(0.0, 1.0);
 
             let mask_stops = [
                 D2D1_GRADIENT_STOP {
@@ -2196,26 +2708,22 @@ impl PillRenderer {
                 None,
                 &mask_col,
             )?;
-
-            let layer_params = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: rect,
-                geometricMask: std::mem::ManuallyDrop::new(None),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                opacityBrush: std::mem::ManuallyDrop::new(Some(mask_brush.into())),
-                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-            };
-            dc.PushLayer(&layer_params, None);
-            if shadow_alpha > 0.02 {
-                let sh = dc.CreateSolidColorBrush(
+            // Create shadow brush BEFORE PushLayer so no `?` can skip PopLayer.
+            let sh_brush = if shadow_alpha > 0.02 {
+                Some(dc.CreateSolidColorBrush(
                     &D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: shadow_alpha },
                     None,
-                )?;
+                )?)
+            } else {
+                None
+            };
+
+            let _layer = LayerGuard::push(dc, rect, mask_brush.into());
+            if let Some(ref sh) = sh_brush {
                 dc.DrawTextLayout(
                     Vector2::new(rect.left - scroll_x, rect.top + 1.0),
                     &full_layout,
-                    &sh,
+                    sh,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
             }
@@ -2225,8 +2733,6 @@ impl PillRenderer {
                 brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
-            dc.PopLayer();
-            std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
         }
         Ok(())
     }
@@ -2383,8 +2889,8 @@ impl PillRenderer {
 
         unsafe {
             for (kind, r) in items {
-                let is_pressed = pressed == Some(kind);
                 let is_hover = hovered == Some(kind);
+                let is_pressed = pressed == Some(kind) && is_hover;
 
                 if is_pressed || is_hover {
                     let bg_alpha = if is_pressed { 0.22 } else { 0.12 };
@@ -2517,17 +3023,64 @@ impl PillRenderer {
     }
 }
 
+/// RAII guard guaranteeing `ID2D1DeviceContext::PopLayer` and `ManuallyDrop` brush release
+/// run symmetrically even on early error returns.
+struct LayerGuard<'a> {
+    dc: &'a ID2D1DeviceContext,
+    params: D2D1_LAYER_PARAMETERS1,
+}
+
+impl<'a> LayerGuard<'a> {
+    fn push(
+        dc: &'a ID2D1DeviceContext,
+        bounds: D2D_RECT_F,
+        opacity_brush: windows::Win32::Graphics::Direct2D::ID2D1Brush,
+    ) -> Self {
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: bounds,
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(Some(opacity_brush)),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe {
+            dc.PushLayer(&params, None);
+        }
+        Self { dc, params }
+    }
+}
+
+impl Drop for LayerGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.dc.PopLayer();
+            std::mem::ManuallyDrop::drop(&mut self.params.opacityBrush);
+        }
+    }
+}
+
+fn muted_text_color(theme: &Theme) -> D2D1_COLOR_F {
+    if theme.is_light {
+        D2D1_COLOR_F { r: 0.78, g: 0.16, b: 0.22, a: 0.96 }
+    } else {
+        D2D1_COLOR_F { r: 1.0, g: 0.56, b: 0.60, a: 0.96 }
+    }
+}
+
 fn marquee_scroll_offset(text_w: f32, box_w: f32, anim_secs: f32, stay_secs: f32) -> (f32, f32) {
     if text_w <= box_w + 1.5 || anim_secs < 0.0 {
         return (0.0, 0.0);
     }
     let max_scroll = (text_w - box_w) + 8.0;
-    let start_hold = 0.55f32;
-    let end_hold = 0.75f32;
-    let travel_budget = (stay_secs - start_hold - 0.40).max(1.1);
-    let speed = (max_scroll / travel_budget).clamp(40.0, 105.0);
-    let fwd_dur = (max_scroll / speed).max(0.45);
-    let back_dur = (fwd_dur * 0.65).max(0.35);
+    // Allow 0.38s slide-in + ~0.57s calm reading pause before starting marquee glide.
+    let start_hold = 0.95f32;
+    let end_hold = 0.85f32;
+    let travel_budget = (stay_secs - start_hold - 0.35).max(1.1);
+    let speed = (max_scroll / travel_budget).clamp(35.0, 68.0);
+    let fwd_dur = (max_scroll / speed).max(0.55);
+    let back_dur = (fwd_dur * 0.75).max(0.45);
     let cycle = start_hold + fwd_dur + end_hold + back_dur;
 
     let t = anim_secs % cycle;
@@ -2616,15 +3169,41 @@ mod tests {
         assert_eq!(marquee_scroll_offset(120.0, 220.0, 1.5, 3.2), (0.0, 0.0));
         // Animations disabled never scrolls.
         assert_eq!(marquee_scroll_offset(320.0, 220.0, -1.0, 3.2), (0.0, 0.0));
-        // Initial hold keeps start readable.
-        let (s0, max_s) = marquee_scroll_offset(320.0, 220.0, 0.3, 3.2);
+        // Initial hold (0.95s) keeps start readable past the 0.38s slide-in.
+        let (s0, max_s) = marquee_scroll_offset(320.0, 220.0, 0.7, 3.2);
         assert_eq!(s0, 0.0);
         assert!((max_s - 108.0).abs() < 0.01);
         // Mid-stay glides smoothly partway across all artists.
-        let (mid, _) = marquee_scroll_offset(320.0, 220.0, 1.7, 3.2);
+        let (mid, _) = marquee_scroll_offset(320.0, 220.0, 1.9, 3.2);
         assert!(mid > 20.0 && mid < max_s);
-        // Reaches full overflow within default 3.2s stay without altering timing.
+        // Reaches full overflow cleanly within default 3.2s stay without altering timing.
         let (end, _) = marquee_scroll_offset(320.0, 220.0, 3.0, 3.2);
         assert!((end - max_s).abs() < 0.5);
+    }
+
+    #[test]
+    fn timeline_anim_glides_on_rewind_and_respects_animations_off() {
+        let mut anim = TimelineAnim::new();
+        let t0 = Instant::now();
+        anim.snap(0.75);
+        assert!(!anim.is_gliding());
+
+        // Rewinding to start (0.0) initiates a smooth glide instead of teleporting.
+        anim.start_glide(0.0, true, t0);
+        assert!(anim.is_gliding());
+        let (mid, glow) = anim.sample(0.0, true, t0 + Duration::from_millis(180));
+        assert!(mid > 0.05 && mid < 0.60, "expected smooth mid-glide, got {mid}");
+        assert!(glow > 0.0);
+
+        // Finishes cleanly at 0.0 with zero residual glow.
+        let (done, done_glow) = anim.sample(0.0, true, t0 + Duration::from_millis(700));
+        assert_eq!(done, 0.0);
+        assert_eq!(done_glow, 0.0);
+        assert!(!anim.is_gliding());
+
+        // With animations disabled, jumps snap immediately.
+        let (snapped, snap_glow) = anim.sample(0.82, false, t0 + Duration::from_millis(710));
+        assert!((snapped - 0.82).abs() < 0.001);
+        assert_eq!(snap_glow, 0.0);
     }
 }

@@ -53,6 +53,9 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
         index: *mut u32,
         mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
     ) -> Result<()> {
+        if index.is_null() || mapping.is_null() {
+            return Err(windows::Win32::Foundation::E_POINTER.into());
+        }
         let name_str = unsafe { name.to_string().unwrap_or_default() };
         if name_str.eq_ignore_ascii_case("BlurAmount") {
             unsafe {

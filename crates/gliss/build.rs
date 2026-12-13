@@ -7,6 +7,9 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.1".into());
+    let win_ver = format!("{}.0", pkg_ver.split(['-', '+']).next().unwrap_or("0.3.1"));
+
     let ico_path = manifest_dir
         .parent()
         .and_then(|p| p.parent())
@@ -15,12 +18,20 @@ fn main() {
         .join("gliss.ico");
     println!("cargo:rerun-if-changed={}", ico_path.display());
 
-    // 1. Embed PerMonitorV2 + Windows 11 + Common Controls v6 manifest via MSVC linker.
+    // 1. Embed PerMonitorV2 + asInvoker + Windows 11 + Common Controls v6 manifest via MSVC linker.
     let manifest_path = out_dir.join("gliss.manifest");
-    let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    let manifest = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.3.0.0" processorArchitecture="*" name="Gliss.Desktop" type="win32"/>
+  <assemblyIdentity version="{win_ver}" processorArchitecture="*" name="Gliss.Desktop" type="win32"/>
   <description>Gliss - Minimal Frosted Glass Now Playing Fly-In</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
@@ -29,7 +40,7 @@ fn main() {
   </dependency>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -39,7 +50,8 @@ fn main() {
     </windowsSettings>
   </application>
 </assembly>
-"#;
+"#
+    );
     fs::write(&manifest_path, manifest).expect("write manifest");
 
     // 2. Pack multi-resolution assets/gliss.ico into a native Win32 .res file (zero external rc.exe).
@@ -48,17 +60,24 @@ fn main() {
     let res_bytes = ico_to_res(&ico_bytes);
     fs::write(&res_path, res_bytes).expect("write icon res");
 
-    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-    println!(
-        "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
-        manifest_path.display()
-    );
-    println!("cargo:rustc-link-arg={}", res_path.display());
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+            manifest_path.display()
+        );
+        println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    }
 }
 
 fn ico_to_res(ico: &[u8]) -> Vec<u8> {
     assert!(ico.len() >= 6, "invalid .ico file");
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    assert!(
+        count > 0 && 6usize.saturating_add(count.saturating_mul(16)) <= ico.len(),
+        "truncated .ico directory"
+    );
     let mut res = Vec::new();
     append_res_record(&mut res, 0, 0, 0, 0, &[]);
 
@@ -80,7 +99,11 @@ fn ico_to_res(ico: &[u8]) -> Vec<u8> {
         let img_offset =
             u32::from_le_bytes([ico[off + 12], ico[off + 13], ico[off + 14], ico[off + 15]])
                 as usize;
-        let img_data = &ico[img_offset..img_offset + bytes_in_res as usize];
+        let end = img_offset
+            .checked_add(bytes_in_res as usize)
+            .expect("ico offset overflow");
+        assert!(end <= ico.len(), "truncated .ico image entry {i}");
+        let img_data = &ico[img_offset..end];
         let icon_id = (i + 1) as u16;
 
         append_res_record(&mut res, 3, icon_id, 0x1030, 0x0409, img_data);

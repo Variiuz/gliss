@@ -1,6 +1,6 @@
-use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::System::Registry::{
@@ -8,7 +8,16 @@ use windows::Win32::System::Registry::{
 };
 use windows_core::w;
 
+use crate::config::{Config, is_reparse_point, read_bounded_utf8, strip_inline_comment};
 use crate::media::AccentColor;
+
+static CACHED_WIN_ACCENT: OnceLock<Mutex<Option<Option<AccentColor>>>> = OnceLock::new();
+
+pub fn invalidate_windows_accent_cache() {
+    if let Some(cell) = CACHED_WIN_ACCENT.get() {
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccentMode {
@@ -383,15 +392,49 @@ impl Theme {
         }
     }
 
-    /// Parses a user-authored custom theme `.ini` file on top of `liquid_glass()` defaults.
+    /// Parses a user-authored custom theme `.ini` file on top of the matching layout preset.
     pub fn parse_custom(id: &str, input: &str) -> Self {
-        let mut t = Self::liquid_glass();
-        t.id = id.to_string();
-        t.name = id.replace(['-', '_'], " ");
+        // Pre-scan `layout` so custom notch/compact/card themes inherit sensible geometry defaults.
+        let mut base_layout = FlyinLayout::Standard;
+        for (idx, raw) in input.lines().enumerate() {
+            let stripped = if idx == 0 {
+                raw.trim_start_matches('\u{FEFF}')
+            } else {
+                raw
+            };
+            let line = stripped.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=')
+                && k.trim() == "layout"
+            {
+                match strip_inline_comment(v.trim()).to_ascii_lowercase().as_str() {
+                    "notch" | "dynamic-notch" => base_layout = FlyinLayout::Notch,
+                    "compact" | "compact-bar" | "micro" => base_layout = FlyinLayout::CompactBar,
+                    "card" | "album-card" | "vinyl" | "deck" => base_layout = FlyinLayout::AlbumCard,
+                    _ => base_layout = FlyinLayout::Standard,
+                }
+            }
+        }
+
+        let mut t = match base_layout {
+            FlyinLayout::Standard => Self::liquid_glass(),
+            FlyinLayout::Notch => Self::dynamic_notch(),
+            FlyinLayout::CompactBar => Self::micro_pill(),
+            FlyinLayout::AlbumCard => Self::vinyl_deck(),
+        };
+        t.id = id.chars().take(64).collect();
+        t.name = id.replace(['-', '_'], " ").chars().take(64).collect();
         t.builtin = false;
 
-        for raw in input.lines() {
-            let line = raw.trim();
+        for (idx, raw) in input.lines().enumerate() {
+            let stripped = if idx == 0 {
+                raw.trim_start_matches('\u{FEFF}')
+            } else {
+                raw
+            };
+            let line = stripped.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
@@ -399,9 +442,14 @@ impl Theme {
                 continue;
             };
             let key = k.trim();
-            let val = v.trim();
+            let val = strip_inline_comment(v.trim());
             match key {
-                "name" if !val.is_empty() => t.name = val.to_string(),
+                "name" if !val.is_empty() => {
+                    let clean: String = val.chars().filter(|c| !c.is_control()).take(64).collect();
+                    if !clean.is_empty() {
+                        t.name = clean;
+                    }
+                }
                 "is_light" => {
                     if let Some(b) = parse_bool(val) {
                         t.is_light = b;
@@ -426,6 +474,13 @@ impl Theme {
                         && n.is_finite()
                     {
                         t.pill_height = n.clamp(40.0, 150.0);
+                    }
+                }
+                "interactive_width_extra" => {
+                    if let Ok(n) = val.parse::<f32>()
+                        && n.is_finite()
+                    {
+                        t.interactive_width_extra = n.clamp(0.0, 120.0);
                     }
                 }
                 "art_size" => {
@@ -575,17 +630,19 @@ impl Theme {
 }
 
 pub fn themes_dir() -> PathBuf {
-    let base = env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    base.join("Gliss").join("themes")
+    Config::config_dir().join("themes")
 }
 
 pub fn ensure_themes_dir() -> PathBuf {
     let dir = themes_dir();
+    if dir.exists() && is_reparse_point(&dir) {
+        return dir;
+    }
     let _ = fs::create_dir_all(&dir);
     let example = dir.join("_custom_theme_template.ini.txt");
-    let sample = "\
+    // Only seed the template once so user edits to it are never overwritten.
+    if !example.exists() {
+        let sample = "\
 # Rename this file to `my-theme.ini` (remove `.txt`) to load it in Gliss!\r\n\
 # Layouts: standard | notch | compact | card\r\n\
 name = Crystal Clear\r\n\
@@ -615,23 +672,30 @@ rim_top_alpha = 0.48\r\n\
 rim_bottom_alpha = 0.14\r\n\
 sheen_alpha = 0.18\r\n\
 progress_dot = true\r\n";
-    let _ = fs::write(example, sample);
+        let _ = fs::write(example, sample);
+    }
     dir
 }
 
 pub fn load_all_themes() -> Vec<Theme> {
     let mut themes = Theme::builtins();
     let dir = ensure_themes_dir();
+    if is_reparse_point(&dir) {
+        return themes;
+    }
     if let Ok(entries) = fs::read_dir(&dir) {
         let mut custom: Vec<Theme> = Vec::new();
         for entry in entries.flatten() {
+            if custom.len() >= 64 {
+                break;
+            }
             let path = entry.path();
             if path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("ini"))
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && let Ok(text) = fs::read_to_string(&path)
+                && let Some(text) = read_bounded_utf8(&path)
             {
                 let id = stem.to_ascii_lowercase();
                 let parsed = Theme::parse_custom(&id, &text);
@@ -656,6 +720,17 @@ pub fn find_theme<'a>(themes: &'a [Theme], id: &str) -> &'a Theme {
 }
 
 fn read_windows_accent_color() -> Option<AccentColor> {
+    let cell = CACHED_WIN_ACCENT.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = *guard {
+        return cached;
+    }
+    let fresh = query_windows_accent_color_reg();
+    *guard = Some(fresh);
+    fresh
+}
+
+fn query_windows_accent_color_reg() -> Option<AccentColor> {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
@@ -703,13 +778,22 @@ fn read_windows_accent_color() -> Option<AccentColor> {
 
 pub fn parse_hex_rgb(s: &str) -> Option<(f32, f32, f32)> {
     let hex = s.trim().trim_start_matches('#');
-    if hex.len() != 6 {
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f32 / 255.0;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f32 / 255.0;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f32 / 255.0;
-    Some((r, g, b))
+    if hex.len() == 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f32 / 255.0;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f32 / 255.0;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f32 / 255.0;
+        Some((r, g, b))
+    } else if hex.len() == 3 {
+        let r = (u8::from_str_radix(&hex[0..1], 16).ok()? * 17) as f32 / 255.0;
+        let g = (u8::from_str_radix(&hex[1..2], 16).ok()? * 17) as f32 / 255.0;
+        let b = (u8::from_str_radix(&hex[2..3], 16).ok()? * 17) as f32 / 255.0;
+        Some((r, g, b))
+    } else {
+        None
+    }
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
@@ -727,21 +811,25 @@ mod tests {
     #[test]
     fn parses_hex_and_custom_form_theme() {
         assert_eq!(parse_hex_rgb("#FFFFFF"), Some((1.0, 1.0, 1.0)));
+        assert_eq!(parse_hex_rgb("#FFF"), Some((1.0, 1.0, 1.0)));
         assert_eq!(parse_hex_rgb("000000"), Some((0.0, 0.0, 0.0)));
         assert_eq!(parse_hex_rgb("#12345"), None);
+        // Must never panic on 6-byte non-ASCII UTF-8 strings!
+        assert_eq!(parse_hex_rgb("#日本"), None);
+        assert_eq!(parse_hex_rgb("#1é234"), None);
 
         let custom = Theme::parse_custom(
             "midnight-notch",
-            "
-            name = Midnight Notch
-            layout = notch
+            "\u{FEFF}
+            name = Midnight Notch # trailing comment
+            layout = notch ; top docked
             pill_width = 340
             pill_height = 56
             art_size = 38
             art_radius = 19
             dock_top = true
             blur_radius = 12.5
-            tint_color = #0A1020
+            tint_color = #0A1020 # navy
             tint_alpha = 0.20
             corner_radius = 24
             album_flow = true
