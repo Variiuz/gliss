@@ -1,0 +1,24 @@
+[workspace]
+members = [
+    "crates/gliss",
+    "crates/gliss-setup",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Gliss"]
+license = "MIT"
+
+[workspace.dependencies]
+windows = "0.62"
+windows-core = "0.62"
+windows-numerics = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
