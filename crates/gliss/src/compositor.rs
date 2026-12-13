@@ -478,6 +478,87 @@ impl GlassCompositor {
         Ok(())
     }
 
+    /// Direct 1:1 GPU-composited offset/fade tracking during an interactive swipe-up gesture.
+    pub fn set_swipe_offset(&self, delta_y_px: f32) -> Result<()> {
+        let y = self.metrics.top_margin_px + delta_y_px;
+        let travel = (self.metrics.pill_h_px + self.metrics.top_margin_px).max(1.0);
+        let up_frac = ((-delta_y_px) / travel).clamp(0.0, 1.0);
+        let opacity = (1.0 - up_frac * 0.72).clamp(0.22, 1.0);
+        let scale = 1.0 - up_frac * 0.04;
+        self.pill_root
+            .SetOffset(Vector3::new(self.metrics.pill_left_px, y, 0.0))?;
+        self.pill_root.SetScale(Vector3::new(scale, scale, 1.0))?;
+        self.pill_root.SetOpacity(opacity)?;
+        Ok(())
+    }
+
+    /// Smoothly finishes dismissing the fly-in upward from its current swipe position.
+    /// Returns the animation duration in milliseconds.
+    pub fn animate_swipe_dismiss(&self, current_delta_y_px: f32) -> Result<u32> {
+        let ease_out = self
+            .compositor
+            .CreateCubicBezierEasingFunction(Vector2::new(0.22, 1.0), Vector2::new(0.36, 1.0))?;
+
+        let end_y = -(self.metrics.pill_h_px + 20.0 * self.metrics.scale);
+        let cur_y = self.metrics.top_margin_px + current_delta_y_px;
+        let full_travel = (self.metrics.top_margin_px - end_y).max(1.0);
+        let rem_frac = ((cur_y - end_y) / full_travel).clamp(0.25, 1.0);
+        let dur_ms = (140.0 + rem_frac * 80.0).round() as u32;
+
+        let offset_anim = self.compositor.CreateVector3KeyFrameAnimation()?;
+        offset_anim.InsertKeyFrameWithEasingFunction(
+            1.0,
+            Vector3::new(self.metrics.pill_left_px, end_y, 0.0),
+            &ease_out,
+        )?;
+        offset_anim.SetDuration(ms(dur_ms as i64))?;
+
+        let scale_anim = self.compositor.CreateVector3KeyFrameAnimation()?;
+        scale_anim.InsertKeyFrameWithEasingFunction(
+            1.0,
+            Vector3::new(0.95, 0.95, 1.0),
+            &ease_out,
+        )?;
+        scale_anim.SetDuration(ms(dur_ms as i64))?;
+
+        let opacity_anim = self.compositor.CreateScalarKeyFrameAnimation()?;
+        opacity_anim.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease_out)?;
+        opacity_anim.SetDuration(ms((dur_ms.saturating_sub(25)).max(100) as i64))?;
+
+        self.pill_root.StartAnimation(h!("Offset"), &offset_anim)?;
+        self.pill_root.StartAnimation(h!("Scale"), &scale_anim)?;
+        self.pill_root.StartAnimation(h!("Opacity"), &opacity_anim)?;
+        Ok(dur_ms)
+    }
+
+    /// Spring-returns the fly-in smoothly back to resting position if a swipe-up was released early.
+    pub fn animate_swipe_snap_back(&self) -> Result<()> {
+        let ease_out = self
+            .compositor
+            .CreateCubicBezierEasingFunction(Vector2::new(0.16, 1.0), Vector2::new(0.30, 1.0))?;
+
+        let offset_anim = self.compositor.CreateVector3KeyFrameAnimation()?;
+        offset_anim.InsertKeyFrameWithEasingFunction(
+            1.0,
+            Vector3::new(self.metrics.pill_left_px, self.metrics.top_margin_px, 0.0),
+            &ease_out,
+        )?;
+        offset_anim.SetDuration(ms(220))?;
+
+        let scale_anim = self.compositor.CreateVector3KeyFrameAnimation()?;
+        scale_anim.InsertKeyFrameWithEasingFunction(1.0, Vector3::new(1.0, 1.0, 1.0), &ease_out)?;
+        scale_anim.SetDuration(ms(220))?;
+
+        let opacity_anim = self.compositor.CreateScalarKeyFrameAnimation()?;
+        opacity_anim.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease_out)?;
+        opacity_anim.SetDuration(ms(180))?;
+
+        self.pill_root.StartAnimation(h!("Offset"), &offset_anim)?;
+        self.pill_root.StartAnimation(h!("Scale"), &scale_anim)?;
+        self.pill_root.StartAnimation(h!("Opacity"), &opacity_anim)?;
+        Ok(())
+    }
+
     /// Begins a hardware Direct2D draw pass into the pill UI surface.
     pub fn draw_ui<F>(&self, draw_fn: F) -> Result<()>
     where

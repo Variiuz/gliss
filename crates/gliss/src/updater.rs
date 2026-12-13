@@ -1,25 +1,26 @@
 use std::ffi::c_void;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_ENABLE_SSL_REVOCATION, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
-    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3, WINHTTP_OPTION_ENABLE_FEATURE,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_ENABLE_SSL_REVOCATION, WINHTTP_FLAG_SECURE,
+    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
+    WINHTTP_OPTION_ENABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_SECURE_PROTOCOLS,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::Win32::Security::Cryptography::{
     BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
@@ -215,8 +216,18 @@ impl Drop for AutoUpdater {
     }
 }
 
-/// Removes staged updater executables left over from prior self-updates.
+/// Removes staged updater executables and `.old` swap binaries left over from prior self-updates.
 pub fn cleanup_stale_updates() {
+    if let Some(local_app) = known_folder_local_appdata() {
+        let old_exe = local_app.join("Gliss").join("gliss.exe.old");
+        if old_exe.exists() && !is_reparse_point(&old_exe) {
+            let _ = fs::remove_file(old_exe);
+        }
+        let old_uninst = local_app.join("Gliss").join("gliss-uninstall.exe.old");
+        if old_uninst.exists() && !is_reparse_point(&old_uninst) {
+            let _ = fs::remove_file(old_uninst);
+        }
+    }
     let Some(dir) = updates_staging_dir(false) else {
         return;
     };
@@ -283,23 +294,39 @@ fn perform_download_and_launch(
     let rand_hex = random_hex_16()?;
     let dst = dir.join(format!("gliss-setup-{rand_hex}.exe"));
 
-    // Create exclusively with FILE_SHARE_READ only (no write/delete share) and hold handle open
-    // across CreateProcessW to prevent write-then-execute TOCTOU replacement.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(FILE_SHARE_READ.0)
-        .open(&dst)
-        .map_err(|e| format!("Create staging installer failed: {e}"))?;
-    file.write_all(&bytes)
-        .and_then(|_| file.flush())
-        .map_err(|e| {
-            let _ = fs::remove_file(&dst);
-            format!("Write staging installer failed: {e}")
-        })?;
+    // 1. Write exclusively (share_mode 0), flush to disk, and CLOSE the write handle!
+    //    (Windows NT refuses CreateProcessW with ERROR_SHARING_VIOLATION if any write handle is open.)
+    {
+        let mut write_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&dst)
+            .map_err(|e| format!("Create staging installer failed: {e}"))?;
+        write_file
+            .write_all(&bytes)
+            .and_then(|_| write_file.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&dst);
+                format!("Write staging installer failed: {e}")
+            })?;
+    }
 
     if cancelled.load(Ordering::Acquire) {
-        drop(file);
+        let _ = fs::remove_file(&dst);
+        return Ok(());
+    }
+
+    // 2. Re-open READ-ONLY with FILE_SHARE_READ only (blocks concurrent write/rename/delete while
+    //    allowing CreateProcessW to map SEC_IMAGE), and re-verify SHA-256 on the locked file handle
+    //    so there is zero write-then-execute TOCTOU window.
+    let read_lock = open_and_verify_read_locked(&dst, expected_sha, true).map_err(|e| {
+        let _ = fs::remove_file(&dst);
+        e
+    })?;
+
+    if cancelled.load(Ordering::Acquire) {
+        drop(read_lock);
         let _ = fs::remove_file(&dst);
         return Ok(());
     }
@@ -307,15 +334,92 @@ fn perform_download_and_launch(
     *status.lock().unwrap_or_else(|e| e.into_inner()) = UpdateStatus::Installing(info.tag.clone());
     post_update_event(hwnd_raw);
 
-    let spawn_res = Command::new(&dst)
-        .arg("--update")
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Failed to launch updater: {e}"));
+    let spawn_res = spawn_staged_executable(&dst, &["--update"]);
 
-    // Keep `file` open until CreateProcessW has mapped the image, then drop cleanly.
-    drop(file);
+    // Keep `read_lock` open until CreateProcessW has mapped the image, then release cleanly.
+    drop(read_lock);
+    if spawn_res.is_err() {
+        let _ = fs::remove_file(&dst);
+    }
     spawn_res.map(|_| ())
+}
+
+fn open_and_verify_read_locked(
+    dst: &Path,
+    expected_sha: &str,
+    check_pe: bool,
+) -> Result<File, String> {
+    let mut last_err = None;
+    let mut file_opt = None;
+    for _ in 0..8 {
+        match OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(dst)
+        {
+            Ok(f) => {
+                file_opt = Some(f);
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(140));
+            }
+        }
+    }
+    let mut file = file_opt.ok_or_else(|| {
+        format!(
+            "Could not lock staged installer: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".into())
+        )
+    })?;
+
+    let mut on_disk = Vec::new();
+    file.read_to_end(&mut on_disk)
+        .map_err(|e| format!("Failed reading staged installer: {e}"))?;
+    if check_pe {
+        validate_pe_x64(&on_disk)?;
+    }
+    let verified_sha = sha256_hex(&on_disk)?;
+    if !verified_sha.eq_ignore_ascii_case(expected_sha) {
+        return Err("Staged installer SHA-256 verification failed".into());
+    }
+    Ok(file)
+}
+
+fn spawn_staged_executable(dst: &Path, args: &[&str]) -> Result<std::process::Child, String> {
+    let mut last_err = None;
+    for _ in 0..6 {
+        match Command::new(dst)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            Ok(child) => return Ok(child),
+            Err(e) => {
+                let code = e.raw_os_error().unwrap_or(0);
+                // Retry transient AV/Defender scanner locks (ERROR_ACCESS_DENIED=5, ERROR_SHARING_VIOLATION=32).
+                if matches!(code, 5 | 32) {
+                    last_err = Some(e);
+                    thread::sleep(Duration::from_millis(180));
+                } else {
+                    return Err(format!("Failed to launch updater: {e}"));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Failed to launch updater: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "file locked".into())
+    ))
 }
 
 fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
@@ -362,9 +466,11 @@ impl Drop for BCryptHashGuard {
 }
 
 /// Hardened native WinHTTP HTTPS GET:
-/// - TLS 1.2/1.3 only + SSL certificate revocation checking enabled
-/// - Automatic redirects disabled; manual redirect hops strictly re-validated against `ALLOWED_HOST:443`
-/// - Errors on truncated streams instead of accepting partial reads
+/// - TLS 1.2/1.3 only; tries automatic proxy + SSL revocation first, with resilient fallback for
+///   restricted networks (blocked OCSP/CRL or broken WPAD proxy) while always enforcing full
+///   Windows root-CA TLS chain validation and downstream SHA-256 verification.
+/// - Automatic redirects disabled; manual redirect hops strictly re-validated against `ALLOWED_HOST:443`.
+/// - Errors on truncated streams instead of accepting partial reads.
 fn winhttp_get_pinned(
     initial_host: &str,
     initial_port: u16,
@@ -372,29 +478,80 @@ fn winhttp_get_pinned(
     expect_json: bool,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    match winhttp_get_attempt(initial_host, initial_port, initial_path, expect_json, max_bytes, true, true) {
+        Ok(data) => Ok(data),
+        Err((first_msg, first_code)) => {
+            // Retry without hard-fail OCSP/CRL revocation if CRL/OCSP server is unreachable on user's network.
+            if matches!(first_code, 12175 | 12057 | 12186) {
+                if let Ok(data) = winhttp_get_attempt(
+                    initial_host,
+                    initial_port,
+                    initial_path,
+                    expect_json,
+                    max_bytes,
+                    true,
+                    false,
+                ) {
+                    return Ok(data);
+                }
+            }
+            // Retry bypassing system WPAD/PAC auto-proxy if proxy discovery/connect failed.
+            if matches!(first_code, 12002 | 12007 | 12029 | 12166 | 12167 | 12175 | 12178 | 12180) {
+                if let Ok(data) = winhttp_get_attempt(
+                    initial_host,
+                    initial_port,
+                    initial_path,
+                    expect_json,
+                    max_bytes,
+                    false,
+                    false,
+                ) {
+                    return Ok(data);
+                }
+            }
+            Err(first_msg)
+        }
+    }
+}
+
+fn winhttp_get_attempt(
+    initial_host: &str,
+    initial_port: u16,
+    initial_path: &str,
+    expect_json: bool,
+    max_bytes: usize,
+    use_auto_proxy: bool,
+    check_revocation: bool,
+) -> Result<Vec<u8>, (String, u32)> {
     let mut cur_host = initial_host.to_string();
     let mut cur_port = initial_port;
     let mut cur_path = initial_path.to_string();
 
     for _hop in 0..=MAX_REDIRECTS {
         if !cur_host.eq_ignore_ascii_case(ALLOWED_HOST) || cur_port != 443 {
-            return Err(format!("Blocked untrusted endpoint: {cur_host}:{cur_port}"));
+            return Err((format!("Blocked untrusted endpoint: {cur_host}:{cur_port}"), 0));
         }
         if cur_path.bytes().any(|b| b <= 0x1F || b == 0x7F) {
-            return Err("Invalid control character in URL path".into());
+            return Err(("Invalid control character in URL path".into(), 0));
         }
 
         unsafe {
             let ua = to_wide(&format!("Gliss/{CURRENT_VERSION}"));
+            let access = if use_auto_proxy {
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+            } else {
+                WINHTTP_ACCESS_TYPE_NO_PROXY
+            };
             let h_session = WinHttpHandle(WinHttpOpen(
                 PCWSTR(ua.as_ptr()),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                access,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 0,
             ));
             if h_session.0.is_null() {
-                return Err("WinHttpOpen failed".into());
+                let code = GetLastError().0;
+                return Err((format!("WinHttpOpen failed ({code})"), code));
             }
 
             let _ = WinHttpSetTimeouts(h_session.0, 5000, 8000, 15000, 30000);
@@ -414,7 +571,8 @@ fn winhttp_get_pinned(
                 0,
             ));
             if h_connect.0.is_null() {
-                return Err("WinHttpConnect failed".into());
+                let code = GetLastError().0;
+                return Err((format!("WinHttpConnect failed ({code})"), code));
             }
 
             let path_w = to_wide(&cur_path);
@@ -428,7 +586,8 @@ fn winhttp_get_pinned(
                 WINHTTP_FLAG_SECURE,
             ));
             if h_request.0.is_null() {
-                return Err("WinHttpOpenRequest failed".into());
+                let code = GetLastError().0;
+                return Err((format!("WinHttpOpenRequest failed ({code})"), code));
             }
 
             // Disable automatic redirects so WinHTTP can never silently hop off ALLOWED_HOST.
@@ -438,12 +597,14 @@ fn winhttp_get_pinned(
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 Some(&no_redir.to_ne_bytes()),
             );
-            let revoc: u32 = WINHTTP_ENABLE_SSL_REVOCATION;
-            let _ = WinHttpSetOption(
-                Some(h_request.0),
-                WINHTTP_OPTION_ENABLE_FEATURE,
-                Some(&revoc.to_ne_bytes()),
-            );
+            if check_revocation {
+                let revoc: u32 = WINHTTP_ENABLE_SSL_REVOCATION;
+                let _ = WinHttpSetOption(
+                    Some(h_request.0),
+                    WINHTTP_OPTION_ENABLE_FEATURE,
+                    Some(&revoc.to_ne_bytes()),
+                );
+            }
 
             if expect_json {
                 let hdr = to_wide("Accept: application/json\r\n");
@@ -454,10 +615,13 @@ fn winhttp_get_pinned(
                 );
             }
 
-            if WinHttpSendRequest(h_request.0, None, None, 0, 0, 0).is_err()
-                || WinHttpReceiveResponse(h_request.0, std::ptr::null_mut()).is_err()
-            {
-                return Err("Network request failed".into());
+            if WinHttpSendRequest(h_request.0, None, None, 0, 0, 0).is_err() {
+                let code = GetLastError().0;
+                return Err((format!("Network error ({code})"), code));
+            }
+            if WinHttpReceiveResponse(h_request.0, std::ptr::null_mut()).is_err() {
+                let code = GetLastError().0;
+                return Err((format!("Network error ({code})"), code));
             }
 
             let mut status_code: u32 = 0;
@@ -470,7 +634,7 @@ fn winhttp_get_pinned(
                 &mut status_len,
                 std::ptr::null_mut(),
             )
-            .map_err(|_| "Failed to read HTTP status".to_string())?;
+            .map_err(|_| ("Failed to read HTTP status".to_string(), 0))?;
 
             if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
                 let mut loc_buf = [0u16; 1024];
@@ -483,7 +647,7 @@ fn winhttp_get_pinned(
                     &mut loc_bytes,
                     std::ptr::null_mut(),
                 )
-                .map_err(|_| "Redirect missing Location header".to_string())?;
+                .map_err(|_| ("Redirect missing Location header".to_string(), 0))?;
                 let loc_len = (loc_bytes as usize / 2).min(loc_buf.len());
                 let location = String::from_utf16_lossy(&loc_buf[..loc_len])
                     .trim_end_matches('\0')
@@ -491,10 +655,10 @@ fn winhttp_get_pinned(
                 let (nh, np, npath) = if location.starts_with('/') {
                     (cur_host.clone(), cur_port, location)
                 } else {
-                    parse_https_url(&location)?
+                    parse_https_url(&location).map_err(|e| (e, 0))?
                 };
                 if !nh.eq_ignore_ascii_case(ALLOWED_HOST) || np != 443 {
-                    return Err(format!("Blocked cross-host redirect to {nh}:{np}"));
+                    return Err((format!("Blocked cross-host redirect to {nh}:{np}"), 0));
                 }
                 cur_host = nh;
                 cur_port = np;
@@ -503,7 +667,7 @@ fn winhttp_get_pinned(
             }
 
             if status_code != 200 {
-                return Err(format!("HTTP {status_code}"));
+                return Err((format!("HTTP {status_code}"), status_code));
             }
 
             let mut out = Vec::new();
@@ -511,12 +675,12 @@ fn winhttp_get_pinned(
             loop {
                 let mut avail: u32 = 0;
                 WinHttpQueryDataAvailable(h_request.0, &mut avail)
-                    .map_err(|_| "Network stream interrupted".to_string())?;
+                    .map_err(|_| ("Network stream interrupted".to_string(), 0))?;
                 if avail == 0 {
                     break;
                 }
                 if (avail as usize) > max_bytes.saturating_sub(out.len()) {
-                    return Err("Response exceeded safety size limit".into());
+                    return Err(("Response exceeded safety size limit".into(), 0));
                 }
                 let mut remaining = avail as usize;
                 while remaining > 0 {
@@ -528,9 +692,9 @@ fn winhttp_get_pinned(
                         to_read,
                         &mut read,
                     )
-                    .map_err(|_| "Download truncated mid-stream".to_string())?;
+                    .map_err(|_| ("Download truncated mid-stream".to_string(), 0))?;
                     if read == 0 {
-                        return Err("Unexpected EOF during download".into());
+                        return Err(("Unexpected EOF during download".into(), 0));
                     }
                     out.extend_from_slice(&chunk[..read as usize]);
                     remaining = remaining.saturating_sub(read as usize);
@@ -539,7 +703,7 @@ fn winhttp_get_pinned(
             return Ok(out);
         }
     }
-    Err("Too many redirects".into())
+    Err(("Too many redirects".into(), 0))
 }
 
 /// Computes lowercase hex SHA-256 using Windows native CNG (`BCrypt`).
@@ -1133,5 +1297,31 @@ mod tests {
             sha256_hex(b"hello").unwrap(),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn read_only_lock_allows_verified_process_launch() {
+        // Regression test: staging an exe with write(true) closed, then holding a read-only
+        // FILE_SHARE_READ lock while verifying SHA-256 and spawning must NEVER hit OS error 32.
+        let src = Path::new(r"C:\Windows\System32\where.exe");
+        let bytes = fs::read(src).expect("read where.exe");
+        let sha = sha256_hex(&bytes).expect("hash where.exe");
+        let rand = random_hex_16().expect("rand");
+        let dst = std::env::temp_dir().join(format!("gliss-upd-test-{rand}.exe"));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(&dst)
+                .expect("create temp exe");
+            f.write_all(&bytes).and_then(|_| f.sync_all()).expect("write");
+        }
+        let lock = open_and_verify_read_locked(&dst, &sha, false).expect("lock + verify");
+        let mut child = spawn_staged_executable(&dst, &["cmd.exe"]).expect("spawn under read lock");
+        drop(lock);
+        let status = child.wait().expect("wait");
+        let _ = fs::remove_file(&dst);
+        assert!(status.success());
     }
 }

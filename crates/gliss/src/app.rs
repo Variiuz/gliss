@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -22,10 +22,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, Result, w};
 
@@ -132,6 +133,13 @@ struct AppState {
     tracking_mouse_leave: bool,
     hovered_hit: Option<OverlayHit>,
     pressed_hit: Option<OverlayHit>,
+    swipe_tracking: bool,
+    swipe_active: bool,
+    swipe_start_screen_y: i32,
+    swipe_last_screen_y: i32,
+    swipe_last_time: Instant,
+    swipe_velocity_y: f32,
+    swipe_offset_px: f32,
 
     menu_visible: bool,
     menu_tracking_leave: bool,
@@ -342,6 +350,13 @@ pub fn run(
         tracking_mouse_leave: false,
         hovered_hit: None,
         pressed_hit: None,
+        swipe_tracking: false,
+        swipe_active: false,
+        swipe_start_screen_y: 0,
+        swipe_last_screen_y: 0,
+        swipe_last_time: Instant::now(),
+        swipe_velocity_y: 0.0,
+        swipe_offset_px: 0.0,
         menu_visible: false,
         menu_tracking_leave: false,
         menu_hovered: None,
@@ -1095,6 +1110,11 @@ impl AppState {
     }
 
     fn finish_hide(&mut self) {
+        if self.swipe_tracking {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.phase = OverlayPhase::Hidden;
         self.overlay_content = OverlayContent::Media;
         self.active_volume = None;
@@ -1102,6 +1122,10 @@ impl AppState {
         self.tracking_mouse_leave = false;
         self.hovered_hit = None;
         self.pressed_hit = None;
+        self.swipe_tracking = false;
+        self.swipe_active = false;
+        self.swipe_offset_px = 0.0;
+        self.swipe_velocity_y = 0.0;
         self.frame_interval_ms = 0;
         self.overlay_wheel_accum = 0;
         unsafe {
@@ -1704,6 +1728,35 @@ impl AppState {
         if self.config.click_through || self.phase != OverlayPhase::Visible {
             return;
         }
+        if self.swipe_tracking {
+            let mut pt = POINT { x: client_x, y: client_y };
+            let _ = unsafe { ClientToScreen(self.overlay_hwnd, &mut pt) };
+            let now = Instant::now();
+            let dt = now.saturating_duration_since(self.swipe_last_time).as_secs_f32();
+            if dt >= 0.001 {
+                let inst_vel = (pt.y - self.swipe_last_screen_y) as f32 / dt;
+                self.swipe_velocity_y = self.swipe_velocity_y * 0.45 + inst_vel * 0.55;
+                self.swipe_last_screen_y = pt.y;
+                self.swipe_last_time = now;
+            }
+            let dy = pt.y - self.swipe_start_screen_y;
+            let engage_px = (6.0 * self.compositor.metrics.scale).round() as i32;
+            if !self.swipe_active && dy <= -engage_px {
+                self.swipe_active = true;
+                self.pressed_hit = None;
+                self.hovered_hit = None;
+                unsafe {
+                    let _ = KillTimer(Some(self.tray_hwnd), TIMER_AUTO_HIDE);
+                }
+                self.redraw_now();
+            }
+            if self.swipe_active {
+                let offset_px = compute_swipe_visual_offset(dy, self.compositor.metrics.scale);
+                self.swipe_offset_px = offset_px;
+                let _ = self.compositor.set_swipe_offset(offset_px);
+                return;
+            }
+        }
         if !self.tracking_mouse_leave {
             self.tracking_mouse_leave = true;
             unsafe {
@@ -1731,8 +1784,11 @@ impl AppState {
     }
 
     fn on_overlay_mouse_leave(&mut self) {
-        self.mouse_inside = false;
         self.tracking_mouse_leave = false;
+        if self.swipe_tracking {
+            return;
+        }
+        self.mouse_inside = false;
         self.hovered_hit = None;
         self.pressed_hit = None;
         self.overlay_wheel_accum = 0;
@@ -1750,19 +1806,57 @@ impl AppState {
     }
 
     fn on_overlay_lbutton_down(&mut self, client_x: i32, client_y: i32) {
-        if self.config.click_through
-            || self.phase != OverlayPhase::Visible
-            || self.overlay_content == OverlayContent::VolumeOnly
-        {
+        if self.config.click_through || self.phase != OverlayPhase::Visible {
             return;
         }
-        self.pressed_hit = self.hit_test_overlay(client_x, client_y).map(|(h, _)| h);
-        if self.pressed_hit.is_some() {
-            self.redraw_now();
+        let mut pt = POINT { x: client_x, y: client_y };
+        let _ = unsafe { ClientToScreen(self.overlay_hwnd, &mut pt) };
+        self.swipe_tracking = true;
+        self.swipe_active = false;
+        self.swipe_start_screen_y = pt.y;
+        self.swipe_last_screen_y = pt.y;
+        self.swipe_last_time = Instant::now();
+        self.swipe_velocity_y = 0.0;
+        self.swipe_offset_px = 0.0;
+        unsafe {
+            let _ = SetCapture(self.overlay_hwnd);
+        }
+
+        if self.overlay_content != OverlayContent::VolumeOnly {
+            self.pressed_hit = self.hit_test_overlay(client_x, client_y).map(|(h, _)| h);
+            if self.pressed_hit.is_some() {
+                self.redraw_now();
+            }
         }
     }
 
     fn on_overlay_lbutton_up(&mut self, client_x: i32, client_y: i32) {
+        if self.swipe_tracking {
+            self.swipe_tracking = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if self.swipe_active {
+                self.swipe_active = false;
+                let offset = self.swipe_offset_px;
+                let vel = self.swipe_velocity_y;
+                self.swipe_offset_px = 0.0;
+                self.swipe_velocity_y = 0.0;
+
+                if should_dismiss_swipe(
+                    offset,
+                    vel,
+                    self.compositor.metrics.pill_h_px,
+                    self.compositor.metrics.scale,
+                ) {
+                    self.dismiss_from_swipe(offset);
+                } else {
+                    self.snap_back_from_swipe(client_x, client_y);
+                }
+                return;
+            }
+        }
+
         if self.config.click_through
             || self.phase != OverlayPhase::Visible
             || self.overlay_content == OverlayContent::VolumeOnly
@@ -1788,6 +1882,73 @@ impl AppState {
             }
         }
         self.redraw_now();
+    }
+
+    fn on_overlay_capture_changed(&mut self) {
+        if !self.swipe_tracking {
+            return;
+        }
+        let was_active = self.swipe_active;
+        self.swipe_tracking = false;
+        self.swipe_active = false;
+        self.swipe_offset_px = 0.0;
+        self.swipe_velocity_y = 0.0;
+        self.pressed_hit = None;
+        if was_active && self.phase == OverlayPhase::Visible {
+            if self.config.animations {
+                let _ = self.compositor.animate_swipe_snap_back();
+            } else {
+                let _ = self.compositor.snap_to_visible();
+            }
+        }
+    }
+
+    fn dismiss_from_swipe(&mut self, current_offset_px: f32) {
+        if self.phase != OverlayPhase::Visible {
+            return;
+        }
+        if !self.config.animations {
+            self.finish_hide();
+            return;
+        }
+        self.phase = OverlayPhase::Hiding;
+        self.mouse_inside = false;
+        self.hovered_hit = None;
+        self.pressed_hit = None;
+        unsafe {
+            let _ = KillTimer(Some(self.tray_hwnd), TIMER_AUTO_HIDE);
+        }
+        let dur_ms = self
+            .compositor
+            .animate_swipe_dismiss(current_offset_px)
+            .unwrap_or(190);
+        unsafe {
+            let _ = SetTimer(Some(self.tray_hwnd), TIMER_FINISH_HIDE, dur_ms + 25, None);
+        }
+    }
+
+    fn snap_back_from_swipe(&mut self, client_x: i32, client_y: i32) {
+        if self.phase != OverlayPhase::Visible {
+            return;
+        }
+        if self.config.animations {
+            let _ = self.compositor.animate_swipe_snap_back();
+        } else {
+            let _ = self.compositor.snap_to_visible();
+        }
+        let still_inside = self.client_point_to_pill_dp(client_x, client_y).is_some();
+        self.mouse_inside = still_inside;
+        if !still_inside {
+            self.hovered_hit = None;
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.tray_hwnd),
+                    TIMER_AUTO_HIDE,
+                    self.config.display_duration_ms.min(2000),
+                    None,
+                );
+            }
+        }
     }
 
     fn on_overlay_wheel(&mut self, screen_x: i32, screen_y: i32, delta: i16) {
@@ -2134,6 +2295,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             | WM_MOUSELEAVE
             | WM_LBUTTONDOWN
             | WM_LBUTTONUP
+            | WM_CAPTURECHANGED
             | WM_MOUSEWHEEL
     ) {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -2196,6 +2358,10 @@ unsafe extern "system" fn overlay_wnd_proc(
             WM_LBUTTONUP => {
                 let (x, y) = lparam_xy(lparam);
                 app.on_overlay_lbutton_up(x, y);
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                app.on_overlay_capture_changed();
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
@@ -2418,6 +2584,22 @@ unsafe extern "system" fn menu_wnd_proc(
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
+fn compute_swipe_visual_offset(dy_px: i32, scale: f32) -> f32 {
+    if dy_px <= 0 {
+        dy_px as f32
+    } else {
+        // Gentle downward rubber-band resistance if pulled slightly past resting position.
+        ((dy_px as f32).sqrt() * 2.0 * scale.min(1.5)).min(8.0 * scale)
+    }
+}
+
+fn should_dismiss_swipe(offset_px: f32, velocity_y: f32, pill_h_px: f32, scale: f32) -> bool {
+    let dist_threshold = pill_h_px * 0.28;
+    let flick_vel = -260.0 * scale;
+    let min_flick_dist = 6.0 * scale;
+    offset_px <= -dist_threshold || (velocity_y <= flick_vel && offset_px <= -min_flick_dist)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2437,5 +2619,18 @@ mod tests {
             build_spotify_track_uri(&snap, false),
             "https://open.spotify.com/search/Exit%202.0%20Lil%20Lano"
         );
+    }
+
+    #[test]
+    fn swipe_dismiss_thresholds_feel_responsive() {
+        // Dragging past 28% of a 68px pill (~19px) dismisses even at zero velocity.
+        assert!(should_dismiss_swipe(-22.0, 0.0, 68.0, 1.0));
+        // Small slow drag snaps back instead of dismissing accidentally.
+        assert!(!should_dismiss_swipe(-10.0, -80.0, 68.0, 1.0));
+        // Quick upward flick dismisses effortlessly even on short travel.
+        assert!(should_dismiss_swipe(-9.0, -340.0, 68.0, 1.0));
+        // Downward pull has soft rubber-band clamping.
+        let rb = compute_swipe_visual_offset(40, 1.0);
+        assert!(rb > 0.0 && rb <= 8.0);
     }
 }

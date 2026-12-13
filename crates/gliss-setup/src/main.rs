@@ -25,7 +25,7 @@ use windows::UI::Composition::{
     CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
     SpriteVisual,
 };
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
     D2D1_PIXEL_FORMAT,
@@ -83,6 +83,7 @@ use windows::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
 };
@@ -100,7 +101,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetMessageW, HTCLIENT, HTTRANSPARENT, IDC_ARROW, IDC_HAND,
+    FindWindowW, GetCursorPos, GetMessageW, GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT,
+    IDC_ARROW, IDC_HAND,
     LoadCursorW, LoadIconW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW,
     PostMessageW, PostQuitMessage, RegisterClassW, SW_MINIMIZE, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOZORDER, SendMessageW, SetCursor, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE,
@@ -516,9 +518,11 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> std::result::Result<(), Strin
         return Err(format!("Refusing to overwrite symlink {}", dest.display()));
     }
     let tmp = dest.with_extension("exe.tmp");
-    if is_reparse_point(&tmp) {
+    let old = dest.with_extension("exe.old");
+    if is_reparse_point(&tmp) || is_reparse_point(&old) {
         return Err(format!("Refusing to write to symlink {}", tmp.display()));
     }
+    let _ = fs::remove_file(&old);
 
     {
         let mut f = OpenOptions::new()
@@ -534,8 +538,9 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> std::result::Result<(), Strin
 
     let tmp_w = path_to_wide(&tmp);
     let dest_w = path_to_wide(dest);
+    let old_w = path_to_wide(&old);
     let mut last_err = None;
-    for _ in 0..12 {
+    for attempt in 0..16 {
         match unsafe {
             MoveFileExW(
                 PCWSTR(tmp_w.as_ptr()),
@@ -548,6 +553,17 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> std::result::Result<(), Strin
                 break;
             }
             Err(e) => {
+                // If `dest` is briefly locked by AV or a slow-exiting image, Windows allows
+                // renaming the locked executable out of the way so `tmp` takes its place cleanly.
+                if attempt == 4 && dest.exists() {
+                    let _ = unsafe {
+                        MoveFileExW(
+                            PCWSTR(dest_w.as_ptr()),
+                            PCWSTR(old_w.as_ptr()),
+                            MOVEFILE_REPLACE_EXISTING,
+                        )
+                    };
+                }
                 last_err = Some(e);
                 thread::sleep(Duration::from_millis(120));
             }
@@ -558,6 +574,7 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> std::result::Result<(), Strin
         let _ = fs::remove_file(&tmp);
         return Err(format!("Could not install {}: {e}", dest.display()));
     }
+    let _ = fs::remove_file(&old);
     Ok(())
 }
 
@@ -571,11 +588,25 @@ fn stop_running_gliss() {
         if let Ok(hwnd) = FindWindowW(TRAY_HOST_CLASS, PCWSTR::null())
             && !hwnd.0.is_null()
         {
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let proc_handle = if pid != 0 {
+                OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok()
+            } else {
+                None
+            };
+
             let _ = PostMessageW(Some(hwnd), WM_APP_EXTERNAL_QUIT, WPARAM(0), LPARAM(0));
-            for _ in 0..30 {
-                thread::sleep(Duration::from_millis(80));
-                if FindWindowW(TRAY_HOST_CLASS, PCWSTR::null()).is_err() {
-                    break;
+
+            if let Some(h) = proc_handle {
+                let _ = WaitForSingleObject(h, 4000);
+                let _ = CloseHandle(h);
+            } else {
+                for _ in 0..35 {
+                    thread::sleep(Duration::from_millis(80));
+                    if FindWindowW(TRAY_HOST_CLASS, PCWSTR::null()).is_err() {
+                        break;
+                    }
                 }
             }
         }
