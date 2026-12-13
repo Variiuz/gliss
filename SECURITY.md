@@ -8,7 +8,7 @@ Only the latest release on `main` receives security updates.
 
 Please **do not** open a public issue for security vulnerabilities.
 
-Report vulnerabilities privately to **alexander.pahl@frostfight.com** with:
+Report vulnerabilities privately to **gliss@vrsn.dev** with:
 - A clear description of the issue and potential impact
 - Steps to reproduce or a proof of concept
 - Affected Gliss version and Windows build

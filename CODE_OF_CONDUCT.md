@@ -6,4 +6,4 @@ Gliss welcomes contributors of all backgrounds.
 - **Stay welcoming** — Harassment, personal attacks, discrimination, or abusive behavior will not be tolerated.
 - **Focus on the work** — Critique code and design decisions thoughtfully, not people.
 
-Instances of unacceptable behavior may be reported privately to **alexander.pahl@frostfight.com**.
+Instances of unacceptable behavior may be reported privately to **gliss@vrsn.dev**.
