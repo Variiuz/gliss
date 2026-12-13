@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "gliss"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "windows",
  "windows-core",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "gliss-setup"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "windows",
  "windows-core",

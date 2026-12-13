@@ -841,11 +841,10 @@ impl AppState {
         let desired = if forced_idle {
             OverlayContent::VolumeOnly
         } else {
-            let track_playing = self.current_track.as_ref().is_some_and(|t| t.is_playing);
             let media_open = self.phase == OverlayPhase::Visible
                 && self.overlay_content != OverlayContent::VolumeOnly
                 && self.current_track.is_some();
-            if track_playing || media_open {
+            if media_open {
                 OverlayContent::MediaWithVolume
             } else {
                 OverlayContent::VolumeOnly
